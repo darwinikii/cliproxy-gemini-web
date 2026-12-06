@@ -156,13 +156,7 @@ type quotaResetResponse struct {
 	Message string `json:"message,omitempty"`
 }
 
-type quotaRequestRecord struct {
-	At     time.Time
-	Tokens int
-}
-
 type accountQuotaState struct {
-	Requests         []quotaRequestRecord
 	DowngradedUntil  map[string]time.Time
 	RateLimitedUntil time.Time
 	RateLimitedModel string
@@ -171,9 +165,6 @@ type accountQuotaState struct {
 type quotaSnapshot struct {
 	Tier             string            `json:"tier"`
 	Policy           string            `json:"policy,omitempty"`
-	Requests1h       int               `json:"requests_1h"`
-	Requests24h      int               `json:"requests_24h"`
-	Tokens24h        int               `json:"tokens_24h"`
 	RateLimited      bool              `json:"rate_limited"`
 	RateLimitedUntil string            `json:"rate_limited_until,omitempty"`
 	DowngradedModels map[string]string `json:"downgraded_models,omitempty"`
@@ -199,15 +190,6 @@ func getOrCreateQuotaStateLocked(clientKey string) *accountQuotaState {
 }
 
 func pruneQuotaStateLocked(state *accountQuotaState, now time.Time) {
-	cutoff := now.Add(-24 * time.Hour)
-	kept := state.Requests[:0]
-	for _, r := range state.Requests {
-		if r.At.After(cutoff) {
-			kept = append(kept, r)
-		}
-	}
-	state.Requests = kept
-
 	for model, until := range state.DowngradedUntil {
 		if !until.After(now) {
 			delete(state.DowngradedUntil, model)
@@ -219,29 +201,22 @@ func pruneQuotaStateLocked(state *accountQuotaState, now time.Time) {
 	}
 }
 
-func recordQuotaSuccess(clientKey, requestedModel, actualModel string, tokens int) {
-	now := time.Now().UTC()
-	if tokens < 0 {
-		tokens = 0
+func recordQuotaSuccess(clientKey, requestedModel, actualModel string, _ int) {
+	reqNorm := strings.TrimSpace(requestedModel)
+	actNorm := strings.TrimSpace(actualModel)
+	if reqNorm == "" || actNorm == "" ||
+		strings.EqualFold(reqNorm, geminiAutoModelID) ||
+		strings.EqualFold(reqNorm, actNorm) {
+		return
 	}
 
+	now := time.Now().UTC()
 	quotaTrackerMu.Lock()
 	defer quotaTrackerMu.Unlock()
 
 	state := getOrCreateQuotaStateLocked(clientKey)
 	pruneQuotaStateLocked(state, now)
-	state.Requests = append(state.Requests, quotaRequestRecord{
-		At:     now,
-		Tokens: tokens,
-	})
-
-	reqNorm := strings.TrimSpace(requestedModel)
-	actNorm := strings.TrimSpace(actualModel)
-	if reqNorm != "" && actNorm != "" &&
-		!strings.EqualFold(reqNorm, geminiAutoModelID) &&
-		!strings.EqualFold(reqNorm, actNorm) {
-		state.DowngradedUntil[reqNorm] = now.Add(defaultRateLimitCooldown)
-	}
+	state.DowngradedUntil[reqNorm] = now.Add(defaultRateLimitCooldown)
 }
 
 func recordQuotaRateLimit(clientKey, model string, retryAfter time.Duration) {
@@ -319,17 +294,6 @@ func getQuotaSnapshot(clientKey string, client *Client, anonymous bool) quotaSna
 	quotaTrackerMu.RLock()
 	state, ok := quotaTracker[clientKey]
 	if ok {
-		cutoff1h := now.Add(-1 * time.Hour)
-		cutoff24h := now.Add(-24 * time.Hour)
-		for _, r := range state.Requests {
-			if r.At.After(cutoff24h) {
-				snap.Requests24h++
-				snap.Tokens24h += r.Tokens
-				if r.At.After(cutoff1h) {
-					snap.Requests1h++
-				}
-			}
-		}
 		if state.RateLimitedUntil.After(now) {
 			snap.RateLimited = true
 			snap.RateLimitedUntil = state.RateLimitedUntil.UTC().Format(time.RFC3339)
@@ -402,7 +366,7 @@ func buildQuotaForClient(ctx context.Context, clientKey string, client *Client) 
 			Window:            "Rate-Limited",
 			RemainingFraction: 0.0,
 			ResetTime:         snap.RateLimitedUntil,
-			Description:       fmt.Sprintf("Rate-Limited | Used 1h: %d req, 24h: %d req (~%d tokens)", snap.Requests1h, snap.Requests24h, snap.Tokens24h),
+			Description:       "Rate-Limited",
 		})
 	} else if client != nil && !client.anonymous && !client.IsHealthy() {
 		alertBuckets = append(alertBuckets, quotaBucket{
@@ -435,15 +399,13 @@ func buildQuotaForClient(ctx context.Context, clientKey string, client *Client) 
 		if snap.Policy != "" {
 			tierDesc += fmt.Sprintf(" (%s)", snap.Policy)
 		}
-		statusDesc := fmt.Sprintf("%s | Used 1h: %d req, 24h: %d req (~%d tokens)",
-			tierDesc, snap.Requests1h, snap.Requests24h, snap.Tokens24h)
 		groups = append(groups, quotaGroup{
 			DisplayName: "Gemini Web — Status",
 			Buckets: []quotaBucket{
 				{
 					Window:            "Status",
 					RemainingFraction: 1.0,
-					Description:       statusDesc,
+					Description:       tierDesc,
 				},
 			},
 		})

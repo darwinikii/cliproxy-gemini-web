@@ -551,7 +551,7 @@
   <header class="page-header">
     <div>
       <h1>Gemini Web Accounts</h1>
-      <p class="lead">Manage Google Gemini Web accounts, browser cookies, session rotation, and 24h usage.</p>
+      <p class="lead">Manage Google Gemini Web accounts, browser cookies, session rotation, and usage limits.</p>
     </div>
     <div class="header-actions">
       <button id="refreshBtn" type="button" disabled>Refresh</button>
@@ -967,9 +967,6 @@
     }, 'Remove');
 
     const tierName = formatTier(acc.tier, acc.anonymous);
-    const req1h = typeof acc.requests_1h === 'number' ? acc.requests_1h : 0;
-    const req24h = typeof acc.requests_24h === 'number' ? acc.requests_24h : 0;
-    const tok24h = typeof acc.tokens_24h === 'number' ? acc.tokens_24h : 0;
     const downgradedKeys = acc.downgraded_models && typeof acc.downgraded_models === 'object'
       ? Object.keys(acc.downgraded_models) : [];
 
@@ -997,10 +994,6 @@
           `${poolLabel}: ${pctLeft.toFixed(1)}%${creditsText}`));
       }
     }
-    quotaParts.push(el('span', {},
-      '1h: ', el('strong', {}, `${req1h} req`),
-      ' · 24h: ', el('strong', {}, `${req24h} req`),
-      ` (~${tok24h.toLocaleString()} tokens)`));
     if (acc.rate_limited) {
       quotaParts.push(el('span', { class: 'quota-warn' },
         `Rate-limited${acc.rate_limited_until ? ' until ' + formatTime(acc.rate_limited_until) : ''}`));
@@ -1115,9 +1108,7 @@
     const disabledCount = accounts.filter((a) => a.disabled).length;
     const activeCount = allCount - disabledCount;
     const healthyCount = accounts.filter((a) => !a.disabled && a.healthy && !a.rate_limited).length;
-    const unhealthyCount = activeCount - healthyCount;
-    const req24h = accounts.reduce((sum, a) => sum + (typeof a.requests_24h === 'number' ? a.requests_24h : 0), 0);
-    const tok24h = accounts.reduce((sum, a) => sum + (typeof a.tokens_24h === 'number' ? a.tokens_24h : 0), 0);
+    const needAttentionCount = activeCount - healthyCount;
 
     $('filterAll').textContent = `All (${allCount})`;
     $('filterActive').textContent = `Active (${activeCount})`;
@@ -1132,10 +1123,8 @@
       return;
     }
     const parts = [`${healthyCount} healthy`];
-    if (unhealthyCount > 0) parts.push(`${unhealthyCount} unhealthy`);
+    if (needAttentionCount > 0) parts.push(`${needAttentionCount} need attention`);
     if (disabledCount > 0) parts.push(`${disabledCount} disabled`);
-    parts.push(`${req24h.toLocaleString()} req`);
-    parts.push(`~${tok24h.toLocaleString()} tok (24h)`);
     $('summary').textContent = parts.join(' · ');
   }
 
