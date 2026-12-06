@@ -186,8 +186,8 @@ func TestHandleMethodModelRoute(t *testing.T) {
 		if resp.Handled != tc.wantHandled {
 			t.Errorf("model.route(%q).Handled = %v, want %v", tc.model, resp.Handled, tc.wantHandled)
 		}
-		if tc.wantHandled && (resp.Target != providerID || resp.TargetModel != tc.wantModel) {
-			t.Errorf("model.route(%q) = %+v, want target=%s model=%s", tc.model, resp, providerID, tc.wantModel)
+		if tc.wantHandled && (resp.TargetKind != "self" || resp.Target != pluginID || resp.TargetModel != tc.wantModel) {
+			t.Errorf("model.route(%q) = %+v, want target_kind=self target=%s model=%s", tc.model, resp, pluginID, tc.wantModel)
 		}
 	}
 }

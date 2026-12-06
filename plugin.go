@@ -221,6 +221,9 @@ type authModelRequest struct {
 
 type modelRouteRequest struct {
 	RequestedModel     string
+	RequestedModelAlt  string `json:"requested_model,omitempty"`
+	Model              string `json:"model,omitempty"`
+	PluginID           string
 	AvailableProviders []string
 	Headers            http.Header
 	Body               []byte
@@ -228,11 +231,11 @@ type modelRouteRequest struct {
 }
 
 type modelRouteResponse struct {
-	Handled     bool   `json:"handled"`
-	TargetKind  string `json:"target_kind,omitempty"`
-	Target      string `json:"target,omitempty"`
-	TargetModel string `json:"target_model,omitempty"`
-	Reason      string `json:"reason,omitempty"`
+	Handled     bool
+	TargetKind  string
+	Target      string
+	TargetModel string
+	Reason      string
 }
 
 type cliFlagSpec struct {
@@ -255,7 +258,7 @@ type cliExecuteResponse struct {
 }
 
 func handleModelRoute(req modelRouteRequest) modelRouteResponse {
-	raw := strings.TrimSpace(req.RequestedModel)
+	raw := strings.TrimSpace(nonEmpty(req.RequestedModel, nonEmpty(req.RequestedModelAlt, req.Model)))
 	if raw == "" {
 		return modelRouteResponse{Handled: false}
 	}
@@ -308,10 +311,15 @@ func handleModelRoute(req modelRouteRequest) modelRouteResponse {
 		return modelRouteResponse{Handled: false}
 	}
 
+	target := strings.TrimSpace(req.PluginID)
+	if target == "" {
+		target = pluginID
+	}
+
 	return modelRouteResponse{
 		Handled:     true,
-		TargetKind:  "provider",
-		Target:      providerID,
+		TargetKind:  "self",
+		Target:      target,
 		TargetModel: clean,
 		Reason:      "routed to cliproxy-gemini-web",
 	}
@@ -560,7 +568,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(cliRegisterResponse{
 			Flags: []cliFlagSpec{
 				{
-					Name:        "--gemini-web-status",
+					Name:        "gemini-web-status",
 					Description: "Print a JSON status summary of configured Gemini Web accounts",
 				},
 			},
@@ -570,6 +578,13 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		var req cliExecuteRequest
 		if len(request) > 0 {
 			_ = json.Unmarshal(request, &req)
+		}
+		flag := strings.TrimPrefix(strings.TrimSpace(req.Flag), "--")
+		if flag != "" && flag != "gemini-web-status" {
+			return okEnvelope(cliExecuteResponse{
+				ExitCode: 1,
+				Output:   fmt.Sprintf("unknown flag %q", req.Flag),
+			})
 		}
 		statusResp := handleStatus(managementRequest{Method: http.MethodGet, Path: managementStatusPath})
 		return okEnvelope(cliExecuteResponse{
