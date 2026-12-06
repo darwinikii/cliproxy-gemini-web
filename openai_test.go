@@ -1,0 +1,755 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestDecodeChatRequest(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantErr  bool
+		check    func(*testing.T, chatCompletionRequest)
+	}{
+		{
+			name: "valid request",
+			input: `{
+				"model": "gemini-auto",
+				"messages": [{"role": "user", "content": "Hello"}],
+				"stream": false
+			}`,
+			check: func(t *testing.T, req chatCompletionRequest) {
+				if req.Model != "gemini-auto" {
+					t.Errorf("model = %q, want %q", req.Model, "gemini-auto")
+				}
+				if len(req.Messages) != 1 {
+					t.Errorf("messages length = %d, want 1", len(req.Messages))
+				}
+				if req.Messages[0].Role != "user" {
+					t.Errorf("role = %q, want %q", req.Messages[0].Role, "user")
+				}
+			},
+		},
+		{
+			name:    "empty payload",
+			input:   "",
+			wantErr: true,
+		},
+		{
+			name:    "invalid JSON",
+			input:   "{invalid}",
+			wantErr: true,
+		},
+		{
+			name:    "empty messages",
+			input:   `{"model": "gemini-auto", "messages": []}`,
+			wantErr: true,
+		},
+		{
+			name: "with tools",
+			input: `{
+				"model": "gemini-auto",
+				"messages": [{"role": "user", "content": "Hello"}],
+				"tools": [{"type": "function", "function": {"name": "test_tool", "parameters": {}}}],
+				"tool_choice": "auto"
+			}`,
+			check: func(t *testing.T, req chatCompletionRequest) {
+				if len(req.Tools) != 1 {
+					t.Errorf("tools length = %d, want 1", len(req.Tools))
+				}
+			},
+		},
+		{
+			name: "with reasoning_effort",
+			input: `{
+				"model": "gemini-auto",
+				"messages": [{"role": "user", "content": "Hello"}],
+				"reasoning_effort": "high"
+			}`,
+			check: func(t *testing.T, req chatCompletionRequest) {
+				if req.ReasoningEffort != "high" {
+					t.Errorf("reasoning_effort = %q, want %q", req.ReasoningEffort, "high")
+				}
+			},
+		},
+		{
+			name: "with conversation_id",
+			input: `{
+				"model": "gemini-auto",
+				"messages": [{"role": "user", "content": "Hello"}],
+				"conversation_id": "cid|rid|rcid"
+			}`,
+			check: func(t *testing.T, req chatCompletionRequest) {
+				if req.ConversationID != "cid|rid|rcid" {
+					t.Errorf("conversation_id = %q, want %q", req.ConversationID, "cid|rid|rcid")
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := decodeChatRequest([]byte(tt.input))
+			if tt.wantErr {
+				if err == nil {
+					t.Error("expected error but got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+				return
+			}
+			if tt.check != nil {
+				tt.check(t, req)
+			}
+		})
+	}
+}
+
+func TestBuildChatPrompt(t *testing.T) {
+	req := chatCompletionRequest{
+		Model: "gemini-auto",
+		Messages: []chatMessage{
+			{Role: "system", Content: json.RawMessage(`"You are a helpful assistant"`)},
+			{Role: "user", Content: json.RawMessage(`"Hello"`)},
+		},
+	}
+
+	prompt, err := buildChatPrompt(req)
+	if err != nil {
+		t.Fatalf("buildChatPrompt error: %v", err)
+	}
+
+	if !strings.Contains(prompt, "You are a helpful assistant") {
+		t.Error("system prompt not in output")
+	}
+	if !strings.Contains(prompt, "Hello") {
+		t.Error("user message not in output")
+	}
+	if !strings.Contains(prompt, "--- message 1 role=system") {
+		t.Error("message formatting incorrect")
+	}
+}
+
+func TestBuildChatPromptWithTools(t *testing.T) {
+	req := chatCompletionRequest{
+		Model: "gemini-auto",
+		Messages: []chatMessage{
+			{Role: "user", Content: json.RawMessage(`"Hello"`)},
+		},
+		Tools: []json.RawMessage{
+			json.RawMessage(`{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}}`),
+		},
+	}
+
+	prompt, err := buildChatPrompt(req)
+	if err != nil {
+		t.Fatalf("buildChatPrompt error: %v", err)
+	}
+
+	if !strings.Contains(prompt, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") {
+		t.Error("tool instruction not in output")
+	}
+	if !strings.Contains(prompt, "get_weather") {
+		t.Error("tool name not in output")
+	}
+	if !strings.Contains(prompt, "```tool_calls") {
+		t.Error("tool_calls fence not in output")
+	}
+}
+
+func TestMessageContent(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    json.RawMessage
+		expected string
+	}{
+		{
+			name:     "simple string",
+			input:    json.RawMessage(`"Hello world"`),
+			expected: "Hello world",
+		},
+		{
+			name:     "content blocks",
+			input:    json.RawMessage(`[{"type": "text", "text": "Hello"}, {"type": "text", "text": "World"}]`),
+			expected: "Hello\nWorld",
+		},
+		{
+			name:     "image_url",
+			input:    json.RawMessage(`[{"type": "image_url", "image_url": {"url": "https://example.com/img.png"}}]`),
+			expected: "[Attached image: https://example.com/img.png (inspect this image to answer the request)]",
+		},
+		{
+			name:     "data URL image",
+			input:    json.RawMessage(`[{"type": "image_url", "image_url": {"url": "data:image/png;base64,abc123"}}]`),
+			expected: "[Attached image: data:image/png;base64,abc123 (inspect this image to answer the request)]",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := messageContent(tt.input)
+			if err != nil {
+				t.Errorf("messageContent error: %v", err)
+				return
+			}
+			if result != tt.expected {
+				t.Errorf("messageContent = %q, want %q", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestWriteToolInstruction(t *testing.T) {
+	var b strings.Builder
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type": "function", "function": {"name": "tool1", "parameters": {}}}`),
+		json.RawMessage(`{"type": "function", "function": {"name": "tool2", "parameters": {}}}`),
+	}
+	writeToolInstruction(&b, tools)
+
+	output := b.String()
+	if !strings.Contains(output, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") {
+		t.Error("header missing")
+	}
+	if !strings.Contains(output, "tool1") || !strings.Contains(output, "tool2") {
+		t.Error("tool names missing")
+	}
+	if !strings.Contains(output, "```tool_calls") {
+		t.Error("tool_calls fence missing")
+	}
+}
+
+func TestCompactJSON(t *testing.T) {
+	input := `{
+  "name": "test",
+  "arguments": {
+    "key": "value"
+  }
+}`
+	expected := `{"name":"test","arguments":{"key":"value"}}`
+	result := compactJSON(input)
+	if result != expected {
+		t.Errorf("compactJSON = %q, want %q", result, expected)
+	}
+}
+
+func TestNormalizeArguments(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    json.RawMessage
+		expected string
+	}{
+		{
+			name:     "object",
+			input:    json.RawMessage(`{"key": "value"}`),
+			expected: `{"key":"value"}`,
+		},
+		{
+			name:     "quoted string",
+			input:    json.RawMessage(`"{\"key\": \"value\"}"`),
+			expected: `{"key":"value"}`,
+		},
+		{
+			name:     "empty",
+			input:    json.RawMessage(`""`),
+			expected: "{}",
+		},
+		{
+			name:     "null",
+			input:    json.RawMessage(`null`),
+			expected: "{}",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := normalizeArguments(tt.input)
+			if result != tt.expected {
+				t.Errorf("normalizeArguments = %q, want %q", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestFindClosingFence(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		start    int
+		expected int
+	}{
+		{
+			name:     "with newline",
+			body:     "```json\n{\"a\":1}\n```\nmore",
+			start:    0,
+			expected: 15,
+		},
+		{
+			name:     "without newline",
+			body:     "```json{\"a\":1}```",
+			start:    0,
+			expected: 14,
+		},
+		{
+			name:     "not found",
+			body:     "```json{\"a\":1}",
+			start:    0,
+			expected: -1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := findClosingFence(tt.body, tt.start)
+			if result != tt.expected {
+				t.Errorf("findClosingFence = %d, want %d", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestPayloadAfterFence(t *testing.T) {
+	tests := []struct {
+		name     string
+		text     string
+		start    int
+		expected string
+	}{
+		{
+			name:     "json fence",
+			text:     "```json\n{\"a\":1}\n```",
+			start:    7,
+			expected: `{"a":1}`,
+		},
+		{
+			name:     "tool_calls fence",
+			text:     "```tool_calls\n[{\"name\":\"test\"}]\n```",
+			start:    14,
+			expected: `[{"name":"test"}]`,
+		},
+		{
+			name:     "no payload",
+			text:     "```json\n```",
+			start:    7,
+			expected: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := payloadAfterFence(tt.text, tt.start)
+			if result != tt.expected {
+				t.Errorf("payloadAfterFence = %q, want %q", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestFencedToolCallPayloads(t *testing.T) {
+	text := "Some text\n```json\n{\"a\":1}\n```\nMore text\n```tool_calls\n[{\"name\":\"test\"}]\n```\nEnd"
+
+	payloads := fencedToolCallPayloads(text)
+	if len(payloads) != 2 {
+		t.Errorf("expected 2 payloads, got %d: %v", len(payloads), payloads)
+	}
+	if payloads[0] != `{"a":1}` {
+		t.Errorf("first payload = %q, want %q", payloads[0], `{"a":1}`)
+	}
+	if payloads[1] != `[{"name":"test"}]` {
+		t.Errorf("second payload = %q, want %q", payloads[1], `[{"name":"test"}]`)
+	}
+}
+
+func TestTryUnmarshalToolCalls(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantOK   bool
+		check    func(*testing.T, []toolCallCandidate)
+	}{
+		{
+			name:   "array of tool calls",
+			input:  `[{"name": "tool1", "arguments": {"arg": "value"}}]`,
+			wantOK: true,
+			check: func(t *testing.T, candidates []toolCallCandidate) {
+				if len(candidates) != 1 {
+					t.Errorf("expected 1 candidate, got %d", len(candidates))
+				}
+				if candidates[0].Name != "tool1" {
+					t.Errorf("name = %q, want %q", candidates[0].Name, "tool1")
+				}
+			},
+		},
+		{
+			name:   "single tool call",
+			input:  `{"name": "tool1", "arguments": {"arg": "value"}}`,
+			wantOK: true,
+			check: func(t *testing.T, candidates []toolCallCandidate) {
+				if len(candidates) != 1 {
+					t.Errorf("expected 1 candidate, got %d", len(candidates))
+				}
+			},
+		},
+		{
+			name:   "empty name",
+			input:  `[{"name": "", "arguments": {}}]`,
+			wantOK: false,
+		},
+		{
+			name:   "invalid JSON",
+			input:  `not json`,
+			wantOK: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			candidates, ok := tryUnmarshalToolCalls(tt.input)
+			if ok != tt.wantOK {
+				t.Errorf("tryUnmarshalToolCalls ok = %v, want %v", ok, tt.wantOK)
+			}
+			if ok && tt.check != nil {
+				tt.check(t, candidates)
+			}
+		})
+	}
+}
+
+func TestParseToolCallsFromResponse(t *testing.T) {
+	text := "Here is the tool call:\n```tool_calls\n[{\"name\": \"get_weather\", \"arguments\": {\"location\": \"New York\"}}]\n```\nDone."
+
+	toolCalls, cleanText, ok := parseToolCallsFromResponse(text)
+	if !ok {
+		t.Error("expected tool calls to be parsed")
+	}
+	if len(toolCalls) != 1 {
+		t.Errorf("expected 1 tool call, got %d", len(toolCalls))
+	}
+	if toolCalls[0].Function.Name != "get_weather" {
+		t.Errorf("tool name = %q, want %q", toolCalls[0].Function.Name, "get_weather")
+	}
+	if strings.Contains(cleanText, "```tool_calls") {
+		t.Error("tool_calls fence should be stripped from clean text")
+	}
+	if strings.Contains(cleanText, "`") {
+		t.Errorf("cleanText should not contain stray backticks: %q", cleanText)
+	}
+
+	// Fence-only response should yield empty remaining text (no stray backtick)
+	onlyFence := "```tool_calls\n[{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Tokyo\"}}]\n```"
+	tc2, remaining, ok2 := parseToolCallsFromResponse(onlyFence)
+	if !ok2 || len(tc2) != 1 {
+		t.Fatalf("expected 1 tool call from fence-only response, ok=%v len=%d", ok2, len(tc2))
+	}
+	if remaining != "" {
+		t.Errorf("remaining = %q, want empty string", remaining)
+	}
+}
+
+func TestResponseFormatPromptAndClean(t *testing.T) {
+	// json_object prompt (also verifies fast path is bypassed when ConversationID is set)
+	reqObj := chatCompletionRequest{
+		Model:          "gemini-4-neon",
+		ConversationID: "c_1|r_1|rc_1",
+		Messages: []chatMessage{
+			{Role: "user", Content: json.RawMessage(`"Return a greeting"`)},
+		},
+		ResponseFormat: json.RawMessage(`{"type":"json_object"}`),
+	}
+	promptObj, err := buildChatPrompt(reqObj)
+	if err != nil {
+		t.Fatalf("buildChatPrompt json_object error: %v", err)
+	}
+	if !strings.Contains(promptObj, "[SYSTEM INSTRUCTION: JSON OUTPUT]") {
+		t.Errorf("expected JSON OUTPUT instruction in prompt, got: %q", promptObj)
+	}
+
+	// json_schema prompt
+	reqSchema := chatCompletionRequest{
+		Model: "gemini-4-neon",
+		Messages: []chatMessage{
+			{Role: "user", Content: json.RawMessage(`"Extract name and age"`)},
+		},
+		ResponseFormat: json.RawMessage(`{
+			"type": "json_schema",
+			"json_schema": {
+				"name": "person",
+				"schema": {
+					"type": "object",
+					"properties": {
+						"name": {"type": "string"},
+						"age": {"type": "integer"}
+					},
+					"required": ["name", "age"]
+				}
+			}
+		}`),
+	}
+	promptSchema, err := buildChatPrompt(reqSchema)
+	if err != nil {
+		t.Fatalf("buildChatPrompt json_schema error: %v", err)
+	}
+	if !strings.Contains(promptSchema, "[SYSTEM INSTRUCTION: STRUCTURED JSON OUTPUT]") {
+		t.Errorf("expected STRUCTURED JSON OUTPUT instruction in prompt, got: %q", promptSchema)
+	}
+	if !strings.Contains(promptSchema, `"required":["name","age"]`) {
+		t.Errorf("expected compact schema JSON in prompt, got: %q", promptSchema)
+	}
+
+	// cleanJSONResponse strips ```json fences and surrounding prose
+	rf := json.RawMessage(`{"type":"json_object"}`)
+	fenced := "```json\n{\"name\":\"Alice\",\"age\":30}\n```"
+	if got := cleanJSONResponse(fenced, rf); got != `{"name":"Alice","age":30}` {
+		t.Errorf("cleanJSONResponse(fenced) = %q, want %q", got, `{"name":"Alice","age":30}`)
+	}
+
+	withProse := "Here is your JSON:\n```json\n{\"ok\":true}\n```\nHope that helps!"
+	if got := cleanJSONResponse(withProse, rf); got != `{"ok":true}` {
+		t.Errorf("cleanJSONResponse(withProse) = %q, want %q", got, `{"ok":true}`)
+	}
+
+	// No response_format leaves text untouched
+	if got := cleanJSONResponse(fenced, nil); got != fenced {
+		t.Errorf("cleanJSONResponse(nil rf) modified text: %q", got)
+	}
+}
+
+func TestParseToolCallsUnclosedAndRepair(t *testing.T) {
+	// 1. Unclosed ```tool_calls fence at EOF
+	unclosed := "```tool_calls\n[{\"name\": \"write_file\", \"arguments\": {\"path\": \"main.py\", \"content\": \"print(1)\"}}]"
+	calls, remaining, ok := parseToolCallsFromResponse(unclosed)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected 1 tool call from unclosed fence, ok=%v len=%d", ok, len(calls))
+	}
+	if calls[0].Function.Name != "write_file" {
+		t.Errorf("name = %q, want write_file", calls[0].Function.Name)
+	}
+	if remaining != "" {
+		t.Errorf("remaining = %q, want empty string", remaining)
+	}
+
+	// 2. Unescaped quotes inside string value ("hello "world" ok")
+	broken1 := "```tool_calls\n[{\"name\": \"write_file\", \"arguments\": {\"a\": \"hello \"world\" ok\"}}]\n```"
+	calls1, rem1, ok1 := parseToolCallsFromResponse(broken1)
+	if !ok1 || len(calls1) != 1 {
+		t.Fatalf("expected repair for unescaped quotes (case 1), ok=%v len=%d", ok1, len(calls1))
+	}
+	if rem1 != "" {
+		t.Errorf("rem1 = %q, want empty", rem1)
+	}
+	var args1 map[string]string
+	if err := json.Unmarshal([]byte(calls1[0].Function.Arguments), &args1); err != nil {
+		t.Fatalf("arguments not valid JSON: %v (%s)", err, calls1[0].Function.Arguments)
+	}
+	if args1["a"] != `hello "world" ok` {
+		t.Errorf("args1[a] = %q, want %q", args1["a"], `hello "world" ok`)
+	}
+
+	// 3. Dropped single backslash inside large Python content string + unclosed fence
+	broken2 := "```tool_calls\n[{\"name\": \"write_file\", \"arguments\": {\"a\": \"metrics = {\\n \\\"k1\\\": 1,\\n \"k2\\\": 2\\n}\"}}]"
+	calls2, rem2, ok2 := parseToolCallsFromResponse(broken2)
+	if !ok2 || len(calls2) != 1 {
+		t.Fatalf("expected repair for dropped backslash (case 2), ok=%v len=%d", ok2, len(calls2))
+	}
+	if rem2 != "" {
+		t.Errorf("rem2 = %q, want empty", rem2)
+	}
+	var args2 map[string]string
+	if err := json.Unmarshal([]byte(calls2[0].Function.Arguments), &args2); err != nil {
+		t.Fatalf("arguments2 not valid JSON: %v (%s)", err, calls2[0].Function.Arguments)
+	}
+	want2 := "metrics = {\n \"k1\": 1,\n \"k2\": 2\n}"
+	if args2["a"] != want2 {
+		t.Errorf("args2[a] = %q, want %q", args2["a"], want2)
+	}
+
+	// 4. Invalid Python regex escapes (\s, \d, \., \') inside execute_code "code" string
+	brokenRegex := "```tool_calls\n[{\"name\": \"execute_code\", \"arguments\": {\"code\": \"import re\\nINC_RE = re.compile(r'^#\\s*include\\s*[<\\\"]([^>\\\"])+')\"}}]\n```"
+	calls3, rem3, ok3 := parseToolCallsFromResponse(brokenRegex)
+	if !ok3 || len(calls3) != 1 {
+		t.Fatalf("expected repair for Python regex escapes, ok=%v len=%d", ok3, len(calls3))
+	}
+	if calls3[0].Function.Name != "execute_code" {
+		t.Errorf("name = %q, want execute_code", calls3[0].Function.Name)
+	}
+	if rem3 != "" {
+		t.Errorf("rem3 = %q, want empty", rem3)
+	}
+	var args3 map[string]string
+	if err := json.Unmarshal([]byte(calls3[0].Function.Arguments), &args3); err != nil {
+		t.Fatalf("arguments3 not valid JSON: %v (%s)", err, calls3[0].Function.Arguments)
+	}
+	want3 := "import re\nINC_RE = re.compile(r'^#\\s*include\\s*[<\"]([^>\"])+')"
+	if args3["code"] != want3 {
+		t.Errorf("args3[code] = %q, want %q", args3["code"], want3)
+	}
+}
+
+func TestBuildChatPromptWithAnchorAndToolFooter(t *testing.T) {
+	req := chatCompletionRequest{
+		Model:          "gemini-4-neon",
+		ConversationID: "c_keep|r_keep|rc_keep",
+		Messages: []chatMessage{
+			{Role: "user", Content: json.RawMessage(`"Earlier user turn"`)},
+			{Role: "assistant", Content: json.RawMessage(`"Earlier assistant reply"`)},
+			{Role: "user", Content: json.RawMessage(`"Cancelled turn"`)},
+			{Role: "assistant", Content: json.RawMessage(`""`)},
+			{Role: "user", Content: json.RawMessage(`"Latest user turn"`)},
+		},
+		Tools: []json.RawMessage{
+			json.RawMessage(`{"type":"function","function":{"name":"terminal","parameters":{}}}`),
+			json.RawMessage(`{"type":"function","function":{"name":"write_file","parameters":{}}}`),
+		},
+	}
+
+	prompt, err := buildChatPromptWithAnchor(req, 1)
+	if err != nil {
+		t.Fatalf("buildChatPromptWithAnchor error: %v", err)
+	}
+
+	if strings.Contains(prompt, "Earlier user turn") || strings.Contains(prompt, "Earlier assistant reply") {
+		t.Errorf("expected messages up to matchedIdx to be sliced off, got: %q", prompt)
+	}
+	if !strings.Contains(prompt, "Cancelled turn") || !strings.Contains(prompt, "Latest user turn") {
+		t.Errorf("expected delta messages after matchedIdx to be present, got: %q", prompt)
+	}
+	if strings.Contains(prompt, "role=assistant") {
+		t.Errorf("expected empty assistant placeholder to be skipped, got: %q", prompt)
+	}
+
+	latestPos := strings.Index(prompt, "Latest user turn")
+	footerPos := strings.Index(prompt, "[ACTIVE CLIENT TOOLS REMINDER]")
+	if footerPos < 0 {
+		t.Fatalf("expected [ACTIVE CLIENT TOOLS REMINDER] footer in prompt, got: %q", prompt)
+	}
+	if footerPos <= latestPos {
+		t.Errorf("expected [ACTIVE CLIENT TOOLS REMINDER] (%d) to appear after Latest user turn (%d)", footerPos, latestPos)
+	}
+	if !strings.Contains(prompt[footerPos:], "terminal, write_file") {
+		t.Errorf("expected available tool names in footer, got: %q", prompt[footerPos:])
+	}
+}
+
+func TestBuildOpenAIResponse(t *testing.T) {
+	payload, err := buildOpenAIResponse("gemini-auto", "Hello world", "Thinking...", "cid|rid|rcid", nil, map[string]int{"total_tokens": 10}, "stop")
+	if err != nil {
+		t.Fatalf("buildOpenAIResponse error: %v", err)
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(payload, &resp); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+
+	if resp["model"] != "gemini-auto" {
+		t.Errorf("model = %v, want %v", resp["model"], "gemini-auto")
+	}
+	choices := resp["choices"].([]any)
+	choice := choices[0].(map[string]any)
+	if choice["message"].(map[string]any)["content"] != "Hello world" {
+		t.Error("content mismatch")
+	}
+	if choice["message"].(map[string]any)["reasoning_content"] != "Thinking..." {
+		t.Error("reasoning_content mismatch")
+	}
+	if resp["conversation_id"] != "cid|rid|rcid" {
+		t.Error("conversation_id mismatch")
+	}
+}
+
+func TestBuildOpenAIStreamChunk(t *testing.T) {
+	chunk, err := buildOpenAIStreamChunk("test-id", "gemini-auto", "Hello", "Thinking", "", nil, "", true, 1234567890)
+	if err != nil {
+		t.Fatalf("buildOpenAIStreamChunk error: %v", err)
+	}
+
+	var chunkMap map[string]any
+	if err := json.Unmarshal(chunk, &chunkMap); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+
+	if chunkMap["model"] != "gemini-auto" {
+		t.Errorf("model = %v, want %v", chunkMap["model"], "gemini-auto")
+	}
+	choices := chunkMap["choices"].([]any)
+	choice := choices[0].(map[string]any)
+	delta := choice["delta"].(map[string]any)
+	if delta["content"] != "Hello" {
+		t.Error("content delta mismatch")
+	}
+	if delta["reasoning_content"] != "Thinking" {
+		t.Error("reasoning_content delta mismatch")
+	}
+	if chunkMap["conversation_id"] == "" {
+		t.Error("conversation_id should be set on first chunk")
+	}
+}
+
+func TestEstimateTokens(t *testing.T) {
+	tests := []struct {
+		name       string
+		text       string
+		minTokens  int
+		maxTokens  int
+	}{
+		{
+			name:       "ASCII text",
+			text:       "Hello world",
+			minTokens:  2,
+			maxTokens:  4,
+		},
+		{
+			name:       "CJK text",
+			text:       "\u4f60\u597d\u4e16\u754c",
+			minTokens:  4,
+			maxTokens:  4,
+		},
+		{
+			name:       "mixed",
+			text:       "Hello \u4e16\u754c",
+			minTokens:  3,
+			maxTokens:  5,
+		},
+		{
+			name:       "empty",
+			text:       "",
+			minTokens:  0,
+			maxTokens:  0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tokens := estimateTokens(tt.text)
+			if tokens < tt.minTokens || tokens > tt.maxTokens {
+				t.Errorf("estimateTokens(%q) = %d, want between %d and %d", tt.text, tokens, tt.minTokens, tt.maxTokens)
+			}
+		})
+	}
+}
+
+func TestIsCJKRune(t *testing.T) {
+	tests := []struct {
+		r        rune
+		expected bool
+	}{
+		{'a', false},
+		{'中', true},
+		{'日', true},
+		{'한', true},
+		{'あ', true},
+		{'ア', true},
+		{'0', false},
+	}
+
+	for _, tt := range tests {
+		result := isCJKRune(tt.r)
+		if result != tt.expected {
+			t.Errorf("isCJKRune(%c) = %v, want %v", tt.r, result, tt.expected)
+		}
+	}
+}

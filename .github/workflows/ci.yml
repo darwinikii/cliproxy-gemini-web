@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        go-version: ['1.23']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+
+      - name: Install GCC (for CGO)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gcc
+
+      - name: Install GCC (for CGO)
+        if: runner.os == 'macOS'
+        run: xcode-select --install || true
+
+      - name: Install GCC (for CGO)
+        if: runner.os == 'Windows'
+        run: choco install mingw -y --no-progress
+
+      - name: Run tests
+        run: CGO_ENABLED=1 go test -v ./...
+
+      - name: Build plugin
+        run: CGO_ENABLED=1 go build -buildmode=c-shared -ldflags="-X main.pluginVersion=0.1.0-test" -o cliproxy-gemini-web${{ matrix.os == 'windows-latest' && '.dll' || matrix.os == 'macos-latest' && '.dylib' || '.so' }} .
+
+      - name: Run ABI smoke test
+        if: runner.os != 'Windows'
+        run: |
+          python3 scripts/abi_smoke.py ./cliproxy-gemini-web${{ matrix.os == 'macos-latest' && '.dylib' || '.so' }}
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Run gofmt
+        run: |
+          if [ -n "$(gofmt -l *.go)" ]; then
+            echo "gofmt found formatting issues:"
+            gofmt -d *.go
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+  release:
+    needs: [test, lint]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Install GCC
+        run: sudo apt-get update && sudo apt-get install -y gcc
+
+      - name: Build release artifacts
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          make package VERSION=${VERSION#v}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cliproxy-gemini-web-${{ github.ref_name }}
+          path: dist/*

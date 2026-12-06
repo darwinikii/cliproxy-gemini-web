@@ -1,0 +1,22 @@
+# Build artifacts
+cliproxy-gemini-web.so
+cliproxy-gemini-web.dylib
+cliproxy-gemini-web.dll
+cliproxy-gemini-web.h
+
+# Distribution
+dist/
+
+# Test files
+*.test
+*.out
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
