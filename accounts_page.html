@@ -3,130 +3,133 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gemini Web accounts — Accounts & Quota</title>
+<title>Gemini Web accounts</title>
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #f8fafc;
-    --surface: #ffffff;
-    --surface-2: #f1f5f9;
-    --fg: #0f172a;
-    --muted: #64748b;
-    --border: #e2e8f0;
-    --accent: #4f46e5;
-    --accent-hover: #4338ca;
-    --accent-soft: #eef2ff;
-    --accent-fg: #ffffff;
-    --sky: #0284c7;
-    --sky-soft: #e0f2fe;
-    --ok: #10b981;
-    --ok-fg: #065f46;
-    --ok-soft: #d1fae5;
-    --warn: #f59e0b;
-    --warn-fg: #92400e;
-    --warn-soft: #fef3c7;
-    --danger: #ef4444;
-    --danger-fg: #991b1b;
-    --danger-soft: #fee2e2;
-    --shadow: 0 1px 3px rgb(15 23 42 / 6%), 0 4px 12px rgb(15 23 42 / 4%);
+    --bg-primary: #fbfaf6;
+    --bg-secondary: #efece5;
+    --bg-tertiary: #e9e6de;
+    --bg-hover: #e3dfd6;
+    --text-primary: #16161a;
+    --text-secondary: #4d4c52;
+    --text-tertiary: #6a6970;
+    --border-color: #e0dcd2;
+    --border-primary: #cdc8bc;
+    --border-hover: #bdb7aa;
+    --primary-color: #0e3f66;
+    --primary-hover: #15507f;
+    --primary-solid: #0e3f66;
+    --primary-solid-hover: #15507f;
+    --primary-contrast: #ffffff;
+    --success-color: #1b7d52;
+    --warning-color: #b45309;
+    --danger-color: #c43a2c;
     --radius: 12px;
   }
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0b1120;
-      --surface: #111827;
-      --surface-2: #1e293b;
-      --fg: #f1f5f9;
-      --muted: #94a3b8;
-      --border: #263247;
-      --accent: #6366f1;
-      --accent-hover: #818cf8;
-      --accent-soft: rgb(99 102 241 / 16%);
-      --sky: #38bdf8;
-      --sky-soft: rgb(56 189 248 / 14%);
-      --ok: #34d399;
-      --ok-fg: #6ee7b7;
-      --ok-soft: rgb(16 185 129 / 15%);
-      --warn: #fbbf24;
-      --warn-fg: #fde68a;
-      --warn-soft: rgb(245 158 11 / 15%);
-      --danger: #f87171;
-      --danger-fg: #fca5a5;
-      --danger-soft: rgb(239 68 68 / 15%);
-      --shadow: 0 2px 8px rgb(0 0 0 / 32%);
+    :root:not([data-theme="light"]) {
+      --bg-primary: #16171b;
+      --bg-secondary: #151412;
+      --bg-tertiary: #1f2025;
+      --bg-hover: #26272e;
+      --text-primary: #eeeef2;
+      --text-secondary: #adaeb8;
+      --text-tertiary: #858794;
+      --border-color: #2a2b32;
+      --border-primary: #383a44;
+      --border-hover: #4a4d59;
+      --primary-color: #5fa8de;
+      --primary-hover: #7bb9e6;
+      --primary-solid: #1d5f8f;
+      --primary-solid-hover: #246ea4;
+      --primary-contrast: #f1f7fc;
+      --success-color: #3fb67f;
+      --warning-color: #ffd862;
+      --danger-color: #ee6a58;
     }
   }
+  :root[data-theme="dark"], [data-theme="dark"] {
+    color-scheme: dark;
+    --bg-primary: #16171b;
+    --bg-secondary: #151412;
+    --bg-tertiary: #1f2025;
+    --bg-hover: #26272e;
+    --text-primary: #eeeef2;
+    --text-secondary: #adaeb8;
+    --text-tertiary: #858794;
+    --border-color: #2a2b32;
+    --border-primary: #383a44;
+    --border-hover: #4a4d59;
+    --primary-color: #5fa8de;
+    --primary-hover: #7bb9e6;
+    --primary-solid: #1d5f8f;
+    --primary-solid-hover: #246ea4;
+    --primary-contrast: #f1f7fc;
+    --success-color: #3fb67f;
+    --warning-color: #ffd862;
+    --danger-color: #ee6a58;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 28px 18px 48px;
-    background: var(--bg);
-    color: var(--fg);
+    padding: 24px 20px 44px;
+    background: var(--bg-primary);
+    color: var(--text-primary);
     font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
   }
-  .shell { max-width: 980px; margin: 0 auto; }
-  .hero {
+  .shell { max-width: 1020px; margin: 0 auto; }
+
+  /* Compact Page Header */
+  .page-header {
     display: flex;
     flex-wrap: wrap;
-    align-items: flex-end;
+    align-items: flex-start;
     justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 20px;
+    gap: 12px 16px;
+    margin-bottom: 16px;
   }
-  .eyebrow {
-    display: inline-flex;
+  .page-header h1 {
+    font-size: 22px;
+    line-height: 1.25;
+    margin: 0 0 4px;
+    letter-spacing: -.01em;
+    color: var(--text-primary);
+  }
+  p.lead {
+    margin: 0;
+    color: var(--text-secondary);
+    max-width: 64ch;
+    font-size: 13.5px;
+  }
+  .header-actions {
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: .06em;
-    text-transform: uppercase;
-    color: var(--accent);
-    background: var(--accent-soft);
-    padding: 3px 10px;
-    border-radius: 999px;
-    margin-bottom: 8px;
+    gap: 8px;
   }
-  h1 { font-size: 24px; line-height: 1.25; margin: 0 0 4px; letter-spacing: -.01em; }
-  p.lead { margin: 0; color: var(--muted); max-width: 68ch; }
-  a { color: var(--accent); text-decoration: none; }
-  a:hover { text-decoration: underline; }
+  a { color: var(--primary-color); text-decoration: none; }
+  a:hover { color: var(--primary-hover); text-decoration: underline; }
   code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    padding: 1px 6px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    padding: 1px 5px;
     border-radius: 5px;
   }
-
-  /* KPI Grid */
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
-    gap: 12px;
-    margin-bottom: 18px;
-  }
-  .kpi {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-    box-shadow: var(--shadow);
-  }
-  .kpi-label { font-size: 12px; color: var(--muted); font-weight: 500; }
-  .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; line-height: 1.2; }
-  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
-  .kpi-ok .kpi-val { color: var(--ok); }
-  .kpi-warn .kpi-val { color: var(--warn); }
 
   /* Buttons & Inputs */
   button, a.btn {
     font: inherit;
     font-weight: 500;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--fg);
+    border: 1px solid var(--border-primary);
+    background: var(--bg-primary);
+    color: var(--text-primary);
     border-radius: 8px;
     padding: 7px 13px;
     cursor: pointer;
@@ -136,144 +139,175 @@
     gap: 6px;
     transition: border-color .15s, background .15s, opacity .15s;
   }
-  button:hover:not(:disabled), a.btn:hover { border-color: var(--muted); text-decoration: none; }
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--accent-fg);
+  button:hover:not(:disabled), a.btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-hover);
+    text-decoration: none;
   }
-  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
-  button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
-  button.danger:hover:not(:disabled) { background: var(--danger-soft); border-color: var(--danger); }
+  button.primary {
+    background: var(--primary-solid);
+    border-color: var(--primary-solid);
+    color: var(--primary-contrast);
+  }
+  button.primary:hover:not(:disabled) {
+    background: var(--primary-solid-hover);
+    border-color: var(--primary-solid-hover);
+  }
+  button.danger {
+    color: var(--danger-color);
+    border-color: color-mix(in srgb, var(--danger-color) 40%, var(--border-primary));
+  }
+  button.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger-color) 10%, var(--bg-primary));
+    border-color: var(--danger-color);
+  }
   button.sm { padding: 5px 10px; font-size: 12.5px; }
   button:disabled { opacity: .5; cursor: default; }
 
   input[type="text"], input[type="password"], select, textarea {
     font: inherit;
     min-width: 0;
-    padding: 8px 11px;
-    border: 1px solid var(--border);
+    padding: 8px 10px;
+    border: 1px solid var(--border-primary);
     border-radius: 8px;
-    background: var(--bg);
-    color: var(--fg);
+    background: var(--bg-primary);
+    color: var(--text-primary);
     transition: border-color .15s;
   }
   input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:focus {
     outline: none;
-    border-color: var(--accent);
+    border-color: var(--primary-color);
   }
   input[type="text"], input[type="password"] { flex: 1; }
   textarea {
     width: 100%;
-    min-height: 92px;
+    min-height: 90px;
     resize: vertical;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12px;
   }
 
-  /* Toolbar */
+  /* CPA-style Toolbar */
   .toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 10px 12px;
+    gap: 10px 12px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 8px 12px;
     margin-bottom: 14px;
-    box-shadow: var(--shadow);
   }
   .filter-group {
     display: inline-flex;
-    background: var(--surface-2);
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
     border-radius: 8px;
-    padding: 3px;
+    padding: 2px;
     gap: 2px;
   }
   .filter-pill {
     border: 0;
     background: transparent;
-    color: var(--muted);
+    color: var(--text-secondary);
     padding: 4px 10px;
     border-radius: 6px;
     font-size: 12.5px;
     font-weight: 500;
   }
+  .filter-pill:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
   .filter-pill.active {
-    background: var(--surface);
-    color: var(--fg);
-    box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+  }
+  .summary {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
   }
   .privacy {
     display: inline-flex;
     gap: 6px;
     align-items: center;
     margin-inline-start: auto;
-    font-size: 13px;
-    color: var(--muted);
+    font-size: 12.5px;
+    color: var(--text-secondary);
     cursor: pointer;
     user-select: none;
   }
 
   /* Panels & Messages */
   .panel {
-    background: var(--surface);
-    border: 1px solid var(--border);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
     border-radius: var(--radius);
     padding: 18px 20px;
     margin-bottom: 16px;
-    box-shadow: var(--shadow);
   }
-  .panel h2 { font-size: 16px; margin: 0 0 8px; }
+  .panel h2 { font-size: 15.5px; margin: 0 0 8px; color: var(--text-primary); }
   .msg {
     padding: 10px 14px;
     border-radius: 10px;
     margin-bottom: 14px;
-    border: 1px solid var(--border);
-    background: var(--surface);
+    border: 1px solid var(--border-color);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: 13.5px;
     font-weight: 500;
   }
-  .msg.error { color: var(--danger-fg); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
-  .msg.ok { color: var(--ok-fg); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
-  .msg.info { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+  .msg.error {
+    color: var(--danger-color);
+    background: color-mix(in srgb, var(--danger-color) 10%, var(--bg-primary));
+    border-color: color-mix(in srgb, var(--danger-color) 35%, var(--border-color));
+  }
+  .msg.ok {
+    color: var(--success-color);
+    background: color-mix(in srgb, var(--success-color) 10%, var(--bg-primary));
+    border-color: color-mix(in srgb, var(--success-color) 35%, var(--border-color));
+  }
+  .msg.info {
+    color: var(--primary-color);
+    background: color-mix(in srgb, var(--primary-color) 10%, var(--bg-primary));
+    border-color: color-mix(in srgb, var(--primary-color) 35%, var(--border-color));
+  }
 
-  /* 3-Step Visual Guide */
+  /* 3-Step Guide (plain bold numeric prefixes) */
   .steps {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
     gap: 10px;
-    margin: 12px 0 16px;
+    margin: 10px 0 16px;
   }
   .step {
-    background: var(--surface-2);
-    border: 1px solid var(--border);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
     border-radius: 10px;
-    padding: 12px 13px;
+    padding: 11px 13px;
     font-size: 13px;
   }
-  .step-num {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 22px;
-    height: 22px;
-    border-radius: 999px;
-    background: var(--accent);
-    color: var(--accent-fg);
-    font-size: 12px;
-    font-weight: 700;
-    margin-bottom: 6px;
+  .step-title {
+    font-weight: 600;
+    margin-bottom: 4px;
+    color: var(--text-primary);
   }
-  .step-title { font-weight: 600; margin-bottom: 4px; }
-  .step p { margin: 0; color: var(--muted); font-size: 12.5px; }
+  .step-num {
+    font-weight: 700;
+    color: var(--primary-color);
+    margin-right: 4px;
+  }
+  .step p { margin: 0; color: var(--text-secondary); font-size: 12.5px; }
 
   /* Dropzone */
   .dropzone {
-    border: 1.5px dashed var(--border);
+    border: 1px dashed var(--border-primary);
     border-radius: 10px;
-    padding: 14px 16px;
-    background: var(--bg);
+    padding: 12px 14px;
+    background: var(--bg-primary);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -283,13 +317,13 @@
     transition: border-color .15s, background .15s;
   }
   .dropzone.dragover {
-    border-color: var(--accent);
-    background: var(--accent-soft);
+    border-color: var(--primary-color);
+    background: var(--bg-tertiary);
   }
-  .dropzone-text { font-size: 13px; color: var(--muted); }
-  .dropzone-text strong { color: var(--fg); display: block; margin-bottom: 2px; }
-  .dropzone-status { font-size: 12px; color: var(--ok); font-weight: 500; margin-top: 4px; }
-  .dropzone-status.err { color: var(--danger); }
+  .dropzone-text { font-size: 12.5px; color: var(--text-secondary); }
+  .dropzone-text strong { color: var(--text-primary); display: block; margin-bottom: 2px; font-size: 13px; }
+  .dropzone-status { font-size: 12px; color: var(--success-color); font-weight: 500; margin-top: 4px; }
+  .dropzone-status.err { color: var(--danger-color); }
 
   /* Forms */
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -300,18 +334,17 @@
     margin-bottom: 12px;
   }
   .field { display: flex; flex-direction: column; gap: 4px; }
-  .field label { font-size: 12.5px; font-weight: 600; color: var(--fg); }
-  .hint { font-size: 11.5px; color: var(--muted); }
+  .field label { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+  .hint { font-size: 11.5px; color: var(--text-tertiary); }
   .field-block { margin-bottom: 12px; }
 
   /* Account Cards */
-  .accounts { display: grid; gap: 14px; }
+  .accounts { display: grid; gap: 12px; }
   .account {
-    background: var(--surface);
-    border: 1px solid var(--border);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
     border-radius: var(--radius);
-    padding: 16px 18px;
-    box-shadow: var(--shadow);
+    padding: 18px 20px;
   }
   .account.is-disabled { opacity: .78; }
   .account header {
@@ -323,17 +356,17 @@
   }
   .account .who {
     font-size: 15px;
-    font-weight: 700;
+    font-weight: 650;
     overflow-wrap: anywhere;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
   }
-  .meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; margin-top: 5px; }
+  .meta { color: var(--text-tertiary); font-size: 12px; overflow-wrap: anywhere; margin-top: 5px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
-  /* Badges */
+  /* Pills / Badges */
   .badge {
     display: inline-flex;
     align-items: center;
@@ -343,31 +376,59 @@
     font-weight: 600;
     border: 1px solid transparent;
   }
-  .badge.ok { color: var(--ok-fg); background: var(--ok-soft); }
-  .badge.off { color: var(--muted); background: var(--surface-2); border-color: var(--border); }
-  .badge.bad { color: var(--danger-fg); background: var(--danger-soft); }
-  .badge.warn { color: var(--warn-fg); background: var(--warn-soft); }
-  .badge.mode { color: var(--accent); background: var(--accent-soft); }
-  .badge.anon { color: var(--sky); background: var(--sky-soft); }
-  .badge.tier { color: var(--fg); background: var(--surface); border-color: var(--border); }
+  .badge.ok {
+    color: var(--success-color);
+    background: color-mix(in srgb, var(--success-color) 12%, var(--bg-primary));
+    border-color: color-mix(in srgb, var(--success-color) 30%, transparent);
+  }
+  .badge.off {
+    color: var(--text-tertiary);
+    background: var(--bg-tertiary);
+    border-color: var(--border-color);
+  }
+  .badge.bad {
+    color: var(--danger-color);
+    background: color-mix(in srgb, var(--danger-color) 12%, var(--bg-primary));
+    border-color: color-mix(in srgb, var(--danger-color) 30%, transparent);
+  }
+  .badge.warn {
+    color: var(--warning-color);
+    background: color-mix(in srgb, var(--warning-color) 14%, var(--bg-primary));
+    border-color: color-mix(in srgb, var(--warning-color) 32%, transparent);
+  }
+  .badge.mode {
+    color: var(--primary-color);
+    background: color-mix(in srgb, var(--primary-color) 11%, var(--bg-primary));
+    border-color: color-mix(in srgb, var(--primary-color) 28%, transparent);
+  }
+  .badge.anon {
+    color: var(--text-secondary);
+    background: var(--bg-secondary);
+    border-color: var(--border-primary);
+  }
+  .badge.tier {
+    color: var(--text-primary);
+    background: var(--bg-primary);
+    border-color: var(--border-primary);
+  }
 
-  /* Tier & Quota Strip */
+  /* Quota Strip */
   .quota-strip {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     margin-top: 12px;
-    padding: 9px 12px;
-    border-radius: 9px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
     font-size: 12.5px;
-    color: var(--muted);
+    color: var(--text-secondary);
   }
-  .quota-strip strong { color: var(--fg); font-weight: 600; }
-  .quota-warn { color: var(--danger); font-weight: 600; }
-  .quota-degraded { color: var(--warn); font-weight: 600; }
+  .quota-strip strong { color: var(--text-primary); font-weight: 600; }
+  .quota-warn { color: var(--danger-color); font-weight: 600; }
+  .quota-degraded { color: var(--warning-color); font-weight: 600; }
 
   /* Models */
   details.models-details { margin-top: 10px; }
@@ -375,95 +436,138 @@
     cursor: pointer;
     font-size: 12.5px;
     font-weight: 600;
-    color: var(--muted);
+    color: var(--text-secondary);
     user-select: none;
   }
-  details.models-details summary:hover { color: var(--fg); }
+  details.models-details summary:hover { color: var(--text-primary); }
   .models { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .model-chip {
     font-size: 11.5px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     padding: 2px 9px;
     border-radius: 999px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    color: var(--fg);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
   }
 
   /* Inline Editor */
   .inline-editor {
     margin-top: 14px;
     padding-top: 14px;
-    border-top: 1px solid var(--border);
+    border-top: 1px solid var(--border-color);
   }
-  .err { color: var(--danger); font-size: 12.5px; margin-top: 10px; overflow-wrap: anywhere; font-weight: 500; }
+  .err { color: var(--danger-color); font-size: 12.5px; margin-top: 10px; overflow-wrap: anywhere; font-weight: 500; }
   .hidden { display: none !important; }
   .empty-state {
-    color: var(--muted);
-    padding: 32px 20px;
+    color: var(--text-secondary);
+    padding: 28px 20px;
     text-align: center;
-    background: var(--surface);
-    border: 1.5px dashed var(--border);
+    background: var(--bg-secondary);
+    border: 1px dashed var(--border-primary);
     border-radius: var(--radius);
   }
   .info-footer {
-    margin-top: 22px;
-    background: var(--surface);
-    border: 1px solid var(--border);
+    margin-top: 20px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
     border-radius: var(--radius);
     padding: 12px 16px;
-    color: var(--muted);
+    color: var(--text-secondary);
     font-size: 13px;
   }
-  .info-footer summary { cursor: pointer; color: var(--fg); font-weight: 600; }
+  .info-footer summary { cursor: pointer; color: var(--text-primary); font-weight: 600; }
   .info-footer p { margin: 8px 0 0; max-width: 78ch; }
-  dialog.panel { max-width: min(440px, calc(100% - 24px)); margin: auto; color: var(--fg); }
-  dialog::backdrop { background: rgb(15 23 42 / 55%); backdrop-filter: blur(2px); }
+  dialog.panel {
+    max-width: min(440px, calc(100% - 24px));
+    margin: auto;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+    border-color: var(--border-primary);
+  }
+  dialog::backdrop { background: rgb(0 0 0 / 45%); }
 </style>
+<script>
+(() => {
+  function parseThemeValue(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    let v = raw.trim();
+    if (!v) return '';
+    if (v.startsWith('{') || v.startsWith('"')) {
+      try {
+        const parsed = JSON.parse(v);
+        if (typeof parsed === 'string') v = parsed.trim();
+        else if (parsed && typeof parsed === 'object') {
+          const candidate = parsed.theme ?? parsed.state?.theme ?? '';
+          v = typeof candidate === 'string' ? candidate.trim() : '';
+        }
+      } catch (_) {}
+    }
+    const lower = v.toLowerCase();
+    if (lower === 'dark' || lower === 'light') return lower;
+    if (lower === 'auto' || lower === 'system') return '';
+    return '';
+  }
+
+  function resolveTheme() {
+    try {
+      if (window.parent && window.parent !== window) {
+        const parentTheme = parseThemeValue(window.parent.document.documentElement.getAttribute('data-theme'));
+        if (parentTheme) return parentTheme;
+      }
+    } catch (_) {}
+    try {
+      const stored = parseThemeValue(localStorage.getItem('theme')) || parseThemeValue(localStorage.getItem('cli-proxy-theme'));
+      if (stored) return stored;
+    } catch (_) {}
+    return '';
+  }
+
+  function syncTheme() {
+    const theme = resolveTheme();
+    if (theme === 'dark' || theme === 'light') {
+      document.documentElement.setAttribute('data-theme', theme);
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+  }
+
+  syncTheme();
+  window.addEventListener('storage', syncTheme);
+  try {
+    if (window.parent && window.parent !== window && typeof MutationObserver !== 'undefined') {
+      const observer = new MutationObserver(syncTheme);
+      observer.observe(window.parent.document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      });
+    }
+  } catch (_) {}
+})();
+</script>
 </head>
 <body>
 <div class="shell">
-  <header class="hero">
+  <header class="page-header">
     <div>
-      <div class="eyebrow">CLIProxyAPI · Gemini Web Plugin</div>
-      <h1>Gemini Web — Accounts &amp; Quota</h1>
-      <p class="lead">Add Google Gemini Web accounts, import or update browser cookies, rotate sessions, and monitor 24-hour usage.</p>
+      <h1>Gemini Web Accounts</h1>
+      <p class="lead">Manage Google Gemini Web accounts, browser cookies, session rotation, and 24h usage.</p>
+    </div>
+    <div class="header-actions">
+      <button id="refreshBtn" type="button" disabled>Refresh</button>
+      <button id="addBtn" type="button" class="primary" disabled>Add Account</button>
     </div>
   </header>
 
   <main>
-    <section id="kpiGrid" class="kpi-grid hidden" aria-label="Account summary">
-      <div class="kpi">
-        <div class="kpi-label">Total Accounts</div>
-        <div id="kpiTotal" class="kpi-val">0</div>
-        <div id="kpiTotalSub" class="kpi-sub">Configured Gemini Web accounts</div>
-      </div>
-      <div class="kpi kpi-ok">
-        <div class="kpi-label">Active / Healthy</div>
-        <div id="kpiHealthy" class="kpi-val">0</div>
-        <div class="kpi-sub">Ready to serve requests</div>
-      </div>
-      <div class="kpi kpi-warn">
-        <div class="kpi-label">Issues / Disabled</div>
-        <div id="kpiIssues" class="kpi-val">0</div>
-        <div id="kpiIssuesSub" class="kpi-sub">Needs attention or cookie refresh</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">24h Usage</div>
-        <div id="kpiUsage" class="kpi-val">0 req</div>
-        <div id="kpiTokens" class="kpi-sub">~0 tokens</div>
-      </div>
-    </section>
-
     <div class="toolbar">
-      <button id="addBtn" class="primary" disabled>+ Add Account</button>
-      <button id="refreshBtn" disabled>Refresh List</button>
       <div class="filter-group" role="tablist" aria-label="Filter accounts">
-        <button id="filterAll" class="filter-pill active" type="button" data-filter="all">All</button>
-        <button id="filterActive" class="filter-pill" type="button" data-filter="active">Active</button>
-        <button id="filterDisabled" class="filter-pill" type="button" data-filter="disabled">Disabled</button>
+        <button id="filterAll" class="filter-pill active" type="button" data-filter="all">All (0)</button>
+        <button id="filterActive" class="filter-pill" type="button" data-filter="active">Active (0)</button>
+        <button id="filterDisabled" class="filter-pill" type="button" data-filter="disabled">Disabled (0)</button>
       </div>
-      <label class="privacy"><input id="privacyToggle" type="checkbox"> Hide email addresses</label>
+      <span id="summary" class="summary" role="status"></span>
+      <label class="privacy"><input id="privacyToggle" type="checkbox"> Hide emails</label>
     </div>
 
     <div id="oauthBanner" class="msg info hidden" role="status">CPA OAuth Login Session active — paste or import your <code>gemini.google.com</code> cookies below and click <strong>Add Account</strong> to complete login.</div>
@@ -483,19 +587,16 @@
       <h2>Add a Gemini Web Account</h2>
       <div class="steps">
         <div class="step">
-          <div class="step-num">1</div>
-          <div class="step-title">Open Gemini Web</div>
+          <div class="step-title"><span class="step-num">1.</span>Open Gemini Web</div>
           <p>Sign in at <a href="https://gemini.google.com/app" target="_blank" rel="noopener noreferrer">gemini.google.com</a> and open DevTools (<code>F12</code> → <strong>Network</strong>).</p>
         </div>
         <div class="step">
-          <div class="step-num">2</div>
-          <div class="step-title">Copy or Export Cookies</div>
-          <p>Copy the full <code>Cookie</code> header from any <code>batchexecute</code> request, <strong>or</strong> export a <code>.json</code> file from Cookie-Editor.</p>
+          <div class="step-title"><span class="step-num">2.</span>Copy or Export Cookies</div>
+          <p>Copy the full <code>Cookie</code> header from a <code>batchexecute</code> request, or export a <code>.json</code> file from Cookie-Editor.</p>
         </div>
         <div class="step">
-          <div class="step-num">3</div>
-          <div class="step-title">Auto Validation &amp; Rotation</div>
-          <p>Paste or drop your file below. The plugin validates the session with Google and rotates <code>__Secure-1PSIDTS</code> automatically in the background.</p>
+          <div class="step-title"><span class="step-num">3.</span>Validate &amp; Auto-Rotate</div>
+          <p>Paste or drop your file below. The plugin validates the session and rotates <code>__Secure-1PSIDTS</code> automatically in the background.</p>
         </div>
       </div>
 
@@ -581,6 +682,7 @@
   let message = null;
   let pendingRemoval = null;
   let editingFile = null;
+  let inlineDraft = { file: null, cookies: '', authUser: '' };
   let activeFilter = 'all';
   let loading = false;
   let mutating = false;
@@ -700,7 +802,7 @@
     return { header: cleaned, count };
   }
 
-  function handleCookieFile(file, targetTextarea, statusNode) {
+  function handleCookieFile(file, targetTextarea, statusNode, onImported) {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
@@ -713,6 +815,7 @@
         return;
       }
       targetTextarea.value = result.header;
+      if (typeof onImported === 'function') onImported(result.header);
       if (statusNode) {
         statusNode.textContent = `Detected ${result.count} cookie${result.count === 1 ? '' : 's'} from ${file.name}.`;
         statusNode.className = 'dropzone-status';
@@ -739,13 +842,18 @@
     node.classList.toggle('hidden', !node.textContent);
   }
 
+  function clearInlineEditor() {
+    editingFile = null;
+    inlineDraft = { file: null, cookies: '', authUser: '' };
+  }
+
   function disconnect(clearSession = false) {
     if (clearSession) {
       try { sessionStorage.removeItem(SESSION_KEY_STORE); } catch (_) {}
     }
     disconnected = true;
     report = null;
-    editingFile = null;
+    clearInlineEditor();
     if ($('removeDialog').open) $('removeDialog').close('keep');
     $('addPanel').classList.add('hidden');
     render();
@@ -815,6 +923,7 @@
 
     const busy = loading || mutating;
     const refreshBtn = el('button', {
+      type: 'button',
       class: 'sm',
       'aria-label': `Refresh session for ${who}`,
       disabled: busy || acc.disabled,
@@ -823,17 +932,26 @@
 
     const isEditing = editingFile === acc.file;
     const cookiesBtn = el('button', {
+      type: 'button',
       class: 'sm',
       'aria-label': `Update cookies for ${who}`,
       disabled: busy,
       onclick: () => {
-        editingFile = isEditing ? null : acc.file;
+        if (isEditing) {
+          clearInlineEditor();
+        } else {
+          editingFile = acc.file;
+          if (inlineDraft.file !== acc.file) {
+            inlineDraft = { file: acc.file, cookies: '', authUser: acc.auth_user || '' };
+          }
+        }
         render();
       },
     }, isEditing ? 'Close' : 'Update Cookies');
 
     const toggleLabel = acc.disabled ? 'Enable' : 'Disable';
     const toggleBtn = el('button', {
+      type: 'button',
       class: 'sm',
       'aria-label': `${toggleLabel} ${who}`,
       disabled: busy,
@@ -841,6 +959,7 @@
     }, toggleLabel);
 
     const removeBtn = el('button', {
+      type: 'button',
       class: 'sm danger',
       'aria-label': `Remove ${who}`,
       disabled: busy,
@@ -874,7 +993,7 @@
 
     const modelsList = Array.isArray(acc.models) ? acc.models : [];
     const modelCount = typeof acc.model_count === 'number' ? acc.model_count : modelsList.length;
-    const modelsBlock = el('details', { class: 'models-details', open: modelsList.length > 0 && modelsList.length <= 8 },
+    const modelsBlock = el('details', { class: 'models-details', open: modelsList.length >= 1 && modelsList.length <= 8 },
       el('summary', {},
         modelCount > 0
           ? `Discovered Models (${modelCount})`
@@ -886,17 +1005,29 @@
 
     let inlineEditor = null;
     if (isEditing) {
+      const draftCookies = inlineDraft.file === acc.file ? inlineDraft.cookies : '';
+      const draftAuthUser = inlineDraft.file === acc.file ? inlineDraft.authUser : (acc.auth_user || '');
+
       const cookiesInput = el('textarea', {
         spellcheck: 'false',
         autocomplete: 'off',
         placeholder: 'Paste full Cookie header or {"cookie": "..."} JSON from gemini.google.com',
+        oninput: (ev) => {
+          inlineDraft = { file: acc.file, cookies: ev.target.value, authUser: authUserInput.value };
+        },
       });
+      cookiesInput.value = draftCookies;
+
       const authUserInput = el('input', {
         type: 'text',
         autocomplete: 'off',
         placeholder: 'Google account slot / auth_user (e.g. 0, 1, 2)',
-        value: acc.auth_user || '',
+        oninput: (ev) => {
+          inlineDraft = { file: acc.file, cookies: cookiesInput.value, authUser: ev.target.value };
+        },
       });
+      authUserInput.value = draftAuthUser;
+
       const inlineFileStatus = el('div', { class: 'dropzone-status hidden' });
       const inlineFileInput = el('input', {
         type: 'file',
@@ -904,7 +1035,9 @@
         class: 'hidden',
         onchange: () => {
           if (inlineFileInput.files && inlineFileInput.files[0]) {
-            handleCookieFile(inlineFileInput.files[0], cookiesInput, inlineFileStatus);
+            handleCookieFile(inlineFileInput.files[0], cookiesInput, inlineFileStatus, (header) => {
+              inlineDraft = { file: acc.file, cookies: header, authUser: authUserInput.value };
+            });
             inlineFileInput.value = '';
           }
         },
@@ -913,20 +1046,21 @@
         type: 'button',
         class: 'sm',
         onclick: () => inlineFileInput.click(),
-      }, 'Import .json / .txt');
+      }, 'Choose File (.json / .txt)');
 
       const saveBtn = el('button', { class: 'primary sm', type: 'submit', disabled: busy }, 'Save & Validate');
       const cancelBtn = el('button', {
         class: 'sm',
         type: 'button',
         disabled: busy,
-        onclick: () => { editingFile = null; render(); },
+        onclick: () => { clearInlineEditor(); render(); },
       }, 'Cancel');
 
       inlineEditor = el('form', {
         class: 'inline-editor',
         onsubmit: (ev) => {
           ev.preventDefault();
+          inlineDraft = { file: acc.file, cookies: cookiesInput.value, authUser: authUserInput.value };
           void updateAccountCookies(acc, cookiesInput.value, authUserInput.value);
         },
       },
@@ -956,28 +1090,33 @@
     );
   }
 
-  function renderKPIs(accounts) {
-    const grid = $('kpiGrid');
-    if (!report || disconnected) {
-      grid.classList.add('hidden');
-      return;
-    }
-    grid.classList.remove('hidden');
-    const total = accounts.length;
-    const healthy = accounts.filter((a) => !a.disabled && a.healthy && !a.rate_limited).length;
-    const issues = total - healthy;
+  function renderSummary(accounts) {
+    const allCount = accounts.length;
+    const disabledCount = accounts.filter((a) => a.disabled).length;
+    const activeCount = allCount - disabledCount;
+    const healthyCount = accounts.filter((a) => !a.disabled && a.healthy && !a.rate_limited).length;
+    const unhealthyCount = activeCount - healthyCount;
     const req24h = accounts.reduce((sum, a) => sum + (typeof a.requests_24h === 'number' ? a.requests_24h : 0), 0);
     const tok24h = accounts.reduce((sum, a) => sum + (typeof a.tokens_24h === 'number' ? a.tokens_24h : 0), 0);
-    const disabledCount = accounts.filter((a) => a.disabled).length;
 
-    $('kpiTotal').textContent = String(total);
-    $('kpiHealthy').textContent = String(healthy);
-    $('kpiIssues').textContent = String(issues);
-    $('kpiIssuesSub').textContent = disabledCount > 0
-      ? `${disabledCount} disabled · ${Math.max(0, issues - disabledCount)} unhealthy`
-      : 'Needs attention or cookie refresh';
-    $('kpiUsage').textContent = `${req24h.toLocaleString()} req`;
-    $('kpiTokens').textContent = `~${tok24h.toLocaleString()} tokens`;
+    $('filterAll').textContent = `All (${allCount})`;
+    $('filterActive').textContent = `Active (${activeCount})`;
+    $('filterDisabled').textContent = `Disabled (${disabledCount})`;
+
+    if (!report) {
+      $('summary').textContent = loading && !disconnected ? 'Loading accounts…' : '';
+      return;
+    }
+    if (allCount === 0) {
+      $('summary').textContent = 'No accounts configured';
+      return;
+    }
+    const parts = [`${healthyCount} healthy`];
+    if (unhealthyCount > 0) parts.push(`${unhealthyCount} unhealthy`);
+    if (disabledCount > 0) parts.push(`${disabledCount} disabled`);
+    parts.push(`${req24h.toLocaleString()} req`);
+    parts.push(`~${tok24h.toLocaleString()} tok (24h)`);
+    $('summary').textContent = parts.join(' · ');
   }
 
   function render() {
@@ -985,7 +1124,7 @@
     $('accessNote').classList.toggle('hidden', !disconnected);
     $('addBtn').disabled = disconnected || loading || mutating;
     $('refreshBtn').disabled = disconnected || loading || mutating;
-    $('refreshBtn').textContent = loading ? 'Refreshing…' : 'Refresh List';
+    $('refreshBtn').textContent = loading ? 'Refreshing…' : 'Refresh';
     list.setAttribute('aria-busy', String(loading));
 
     for (const pill of document.querySelectorAll('.filter-pill')) {
@@ -993,7 +1132,7 @@
     }
 
     if (!report) {
-      renderKPIs([]);
+      renderSummary([]);
       list.replaceChildren(loading && !disconnected
         ? el('div', { class: 'empty-state' }, 'Loading accounts…')
         : '');
@@ -1001,7 +1140,7 @@
     }
 
     const accounts = Array.isArray(report.accounts) ? report.accounts : [];
-    renderKPIs(accounts);
+    renderSummary(accounts);
 
     const filtered = accounts
       .map((acc, idx) => ({ acc, idx }))
@@ -1013,7 +1152,7 @@
 
     if (accounts.length === 0) {
       list.replaceChildren(el('div', { class: 'empty-state' },
-        'No Gemini Web accounts yet. Click “+ Add Account” to configure one.'));
+        'No Gemini Web accounts yet. Click “Add Account” to configure one.'));
       return;
     }
     if (filtered.length === 0) {
@@ -1083,7 +1222,7 @@
       if (loginState) body.login_state = loginState;
       await directRequest('POST', '/v0/management/gemini-web/cookies', body);
       if (disconnected) return;
-      editingFile = null;
+      clearInlineEditor();
       if (loginState) {
         $('oauthBanner').classList.add('hidden');
         showMessage('OAuth login completed! You can close this tab and return to CLIProxyAPI.', 'ok');
@@ -1138,7 +1277,7 @@
     try {
       await directRequest('DELETE', '/v8/management/credentials?name=' + encodeURIComponent(acc.file));
       if (disconnected) return;
-      if (editingFile === acc.file) editingFile = null;
+      if (editingFile === acc.file) clearInlineEditor();
       showMessage('Account removed.', 'ok');
       mutating = false;
       await load();
