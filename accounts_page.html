@@ -3,170 +3,569 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gemini Web accounts</title>
+<title>Gemini Web accounts — Accounts & Quota</title>
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --border: #d0d7de; --card: #f6f8fa;
-    --accent: #2563eb; --accent-fg: #ffffff; --danger: #cf222e; --ok: #1a7f37; --warn: #9a6700;
-    --chip-bg: #eef2f6;
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --fg: #0f172a;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --accent-soft: #eef2ff;
+    --accent-fg: #ffffff;
+    --sky: #0284c7;
+    --sky-soft: #e0f2fe;
+    --ok: #10b981;
+    --ok-fg: #065f46;
+    --ok-soft: #d1fae5;
+    --warn: #f59e0b;
+    --warn-fg: #92400e;
+    --warn-soft: #fef3c7;
+    --danger: #ef4444;
+    --danger-fg: #991b1b;
+    --danger-soft: #fee2e2;
+    --shadow: 0 1px 3px rgb(15 23 42 / 6%), 0 4px 12px rgb(15 23 42 / 4%);
+    --radius: 12px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --border: #30363d; --card: #161b22;
-      --accent: #3b82f6; --danger: #f85149; --ok: #3fb950; --warn: #d29922;
-      --chip-bg: #21262d;
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --border: #263247;
+      --accent: #6366f1;
+      --accent-hover: #818cf8;
+      --accent-soft: rgb(99 102 241 / 16%);
+      --sky: #38bdf8;
+      --sky-soft: rgb(56 189 248 / 14%);
+      --ok: #34d399;
+      --ok-fg: #6ee7b7;
+      --ok-soft: rgb(16 185 129 / 15%);
+      --warn: #fbbf24;
+      --warn-fg: #fde68a;
+      --warn-soft: rgb(245 158 11 / 15%);
+      --danger: #f87171;
+      --danger-fg: #fca5a5;
+      --danger-soft: rgb(239 68 68 / 15%);
+      --shadow: 0 2px 8px rgb(0 0 0 / 32%);
     }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
-         font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  p.lead { margin: 0 0 20px; color: var(--muted); }
-  button, a.btn { font: inherit; border: 1px solid var(--border); background: var(--card); color: var(--fg);
-                  border-radius: 6px; padding: 6px 12px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
-  button:hover, a.btn:hover { border-color: var(--muted); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
-  button.danger { color: var(--danger); }
+  body {
+    margin: 0;
+    padding: 28px 18px 48px;
+    background: var(--bg);
+    color: var(--fg);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
+  }
+  .shell { max-width: 980px; margin: 0 auto; }
+  .hero {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 3px 10px;
+    border-radius: 999px;
+    margin-bottom: 8px;
+  }
+  h1 { font-size: 24px; line-height: 1.25; margin: 0 0 4px; letter-spacing: -.01em; }
+  p.lead { margin: 0; color: var(--muted); max-width: 68ch; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    padding: 1px 6px;
+    border-radius: 5px;
+  }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; line-height: 1.2; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .kpi-ok .kpi-val { color: var(--ok); }
+  .kpi-warn .kpi-val { color: var(--warn); }
+
+  /* Buttons & Inputs */
+  button, a.btn {
+    font: inherit;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--fg);
+    border-radius: 8px;
+    padding: 7px 13px;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: border-color .15s, background .15s, opacity .15s;
+  }
+  button:hover:not(:disabled), a.btn:hover { border-color: var(--muted); text-decoration: none; }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+  }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
+  button.danger:hover:not(:disabled) { background: var(--danger-soft); border-color: var(--danger); }
+  button.sm { padding: 5px 10px; font-size: 12.5px; }
   button:disabled { opacity: .5; cursor: default; }
+
   input[type="text"], input[type="password"], select, textarea {
-    font: inherit; min-width: 0; padding: 7px 10px; border: 1px solid var(--border);
-    border-radius: 6px; background: var(--bg); color: var(--fg);
+    font: inherit;
+    min-width: 0;
+    padding: 8px 11px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg);
+    color: var(--fg);
+    transition: border-color .15s;
+  }
+  input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
   }
   input[type="text"], input[type="password"] { flex: 1; }
-  textarea { width: 100%; min-height: 88px; resize: vertical;
-             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
-         background: var(--chip-bg); padding: 1px 5px; border-radius: 4px; }
-  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
-  .privacy { display: inline-flex; gap: 6px; align-items: center; margin-inline-start: auto; }
-  .summary { color: var(--muted); margin: 0 0 12px; }
-  .panel { border: 1px solid var(--border); background: var(--card); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
-  .panel h2 { font-size: 15px; margin: 0 0 8px; }
-  .panel ol { margin: 0 0 14px; padding-left: 20px; }
-  .panel li { margin-bottom: 6px; }
+  textarea {
+    width: 100%;
+    min-height: 92px;
+    resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+  }
+
+  /* Toolbar */
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    margin-bottom: 14px;
+    box-shadow: var(--shadow);
+  }
+  .filter-group {
+    display: inline-flex;
+    background: var(--surface-2);
+    border-radius: 8px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .filter-pill {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .filter-pill.active {
+    background: var(--surface);
+    color: var(--fg);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+  }
+  .privacy {
+    display: inline-flex;
+    gap: 6px;
+    align-items: center;
+    margin-inline-start: auto;
+    font-size: 13px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  /* Panels & Messages */
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow);
+  }
+  .panel h2 { font-size: 16px; margin: 0 0 8px; }
+  .msg {
+    padding: 10px 14px;
+    border-radius: 10px;
+    margin-bottom: 14px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-weight: 500;
+  }
+  .msg.error { color: var(--danger-fg); background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
+  .msg.ok { color: var(--ok-fg); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .msg.info { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+
+  /* 3-Step Visual Guide */
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+    gap: 10px;
+    margin: 12px 0 16px;
+  }
+  .step {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 13px;
+    font-size: 13px;
+  }
+  .step-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+  .step-title { font-weight: 600; margin-bottom: 4px; }
+  .step p { margin: 0; color: var(--muted); font-size: 12.5px; }
+
+  /* Dropzone */
+  .dropzone {
+    border: 1.5px dashed var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    background: var(--bg);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+    transition: border-color .15s, background .15s;
+  }
+  .dropzone.dragover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .dropzone-text { font-size: 13px; color: var(--muted); }
+  .dropzone-text strong { color: var(--fg); display: block; margin-bottom: 2px; }
+  .dropzone-status { font-size: 12px; color: var(--ok); font-weight: 500; margin-top: 4px; }
+  .dropzone-status.err { color: var(--danger); }
+
+  /* Forms */
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px; margin-bottom: 10px; }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+    gap: 12px;
+    margin-bottom: 12px;
+  }
   .field { display: flex; flex-direction: column; gap: 4px; }
-  .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
-  .field-block { margin-bottom: 10px; }
-  .accounts { display: grid; gap: 12px; }
-  .account { border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
-  .account header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; }
-  .account .who { font-weight: 600; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-  .meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; margin-top: 4px; }
+  .field label { font-size: 12.5px; font-weight: 600; color: var(--fg); }
+  .hint { font-size: 11.5px; color: var(--muted); }
+  .field-block { margin-bottom: 12px; }
+
+  /* Account Cards */
+  .accounts { display: grid; gap: 14px; }
+  .account {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+  }
+  .account.is-disabled { opacity: .78; }
+  .account header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .account .who {
+    font-size: 15px;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; margin-top: 5px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .badge { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-weight: 500; }
-  .badge.ok { color: var(--ok); }
-  .badge.off { color: var(--muted); }
-  .badge.bad { color: var(--danger); }
-  .badge.mode { color: var(--accent); }
-  .badge.anon { color: var(--warn); }
-  .badge.tier { color: var(--fg); background: var(--chip-bg); border-color: var(--border); }
-  .quota-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px;
-                 padding: 7px 10px; border-radius: 6px; background: var(--card); border: 1px solid var(--border);
-                 font-size: 12px; color: var(--muted); }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    font-size: 11.5px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .badge.ok { color: var(--ok-fg); background: var(--ok-soft); }
+  .badge.off { color: var(--muted); background: var(--surface-2); border-color: var(--border); }
+  .badge.bad { color: var(--danger-fg); background: var(--danger-soft); }
+  .badge.warn { color: var(--warn-fg); background: var(--warn-soft); }
+  .badge.mode { color: var(--accent); background: var(--accent-soft); }
+  .badge.anon { color: var(--sky); background: var(--sky-soft); }
+  .badge.tier { color: var(--fg); background: var(--surface); border-color: var(--border); }
+
+  /* Tier & Quota Strip */
+  .quota-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
   .quota-strip strong { color: var(--fg); font-weight: 600; }
-  .quota-warn { color: var(--danger); font-weight: 500; }
-  .quota-degraded { color: var(--warn); font-weight: 500; }
-  .models-section { margin-top: 10px; }
-  .models-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-  .models { display: flex; flex-wrap: wrap; gap: 6px; }
-  .model-chip { font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-                padding: 2px 8px; border-radius: 999px; background: var(--chip-bg); border: 1px solid var(--border); }
-  .inline-editor { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
-  .msg { padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; border: 1px solid var(--border); }
-  .msg.error { color: var(--danger); border-color: var(--danger); }
-  .msg.ok { color: var(--ok); border-color: var(--ok); }
-  .err { color: var(--danger); font-size: 12px; margin-top: 8px; overflow-wrap: anywhere; }
+  .quota-warn { color: var(--danger); font-weight: 600; }
+  .quota-degraded { color: var(--warn); font-weight: 600; }
+
+  /* Models */
+  details.models-details { margin-top: 10px; }
+  details.models-details summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+    user-select: none;
+  }
+  details.models-details summary:hover { color: var(--fg); }
+  .models { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .model-chip {
+    font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--fg);
+  }
+
+  /* Inline Editor */
+  .inline-editor {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .err { color: var(--danger); font-size: 12.5px; margin-top: 10px; overflow-wrap: anywhere; font-weight: 500; }
   .hidden { display: none !important; }
-  .empty-state { color: var(--muted); padding: 24px; text-align: center; border: 1px dashed var(--border); border-radius: 8px; }
-  details { margin: 20px 0 0; color: var(--muted); }
-  summary { cursor: pointer; color: var(--fg); }
-  details p { max-width: 72ch; }
-  dialog.panel { max-width: min(420px, calc(100% - 24px)); margin: auto; color: var(--fg); }
-  dialog::backdrop { background: rgb(0 0 0 / 45%); }
-  a { color: var(--accent); }
+  .empty-state {
+    color: var(--muted);
+    padding: 32px 20px;
+    text-align: center;
+    background: var(--surface);
+    border: 1.5px dashed var(--border);
+    border-radius: var(--radius);
+  }
+  .info-footer {
+    margin-top: 22px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 16px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .info-footer summary { cursor: pointer; color: var(--fg); font-weight: 600; }
+  .info-footer p { margin: 8px 0 0; max-width: 78ch; }
+  dialog.panel { max-width: min(440px, calc(100% - 24px)); margin: auto; color: var(--fg); }
+  dialog::backdrop { background: rgb(15 23 42 / 55%); backdrop-filter: blur(2px); }
 </style>
 </head>
 <body>
-<h1>Gemini Web accounts</h1>
-<p class="lead">Manage Gemini Web accounts, update browser cookies, rotate sessions, and inspect discovered models.</p>
+<div class="shell">
+  <header class="hero">
+    <div>
+      <div class="eyebrow">CLIProxyAPI · Gemini Web Plugin</div>
+      <h1>Gemini Web — Accounts &amp; Quota</h1>
+      <p class="lead">Add Google Gemini Web accounts, import or update browser cookies, rotate sessions, and monitor 24-hour usage.</p>
+    </div>
+  </header>
 
-<main>
-  <div class="toolbar">
-    <button id="addBtn" class="primary" disabled>Add account</button>
-    <button id="refreshBtn" disabled>Refresh</button>
-    <label class="privacy"><input id="privacyToggle" type="checkbox"> Hide email addresses</label>
-  </div>
+  <main>
+    <section id="kpiGrid" class="kpi-grid hidden" aria-label="Account summary">
+      <div class="kpi">
+        <div class="kpi-label">Total Accounts</div>
+        <div id="kpiTotal" class="kpi-val">0</div>
+        <div id="kpiTotalSub" class="kpi-sub">Configured Gemini Web accounts</div>
+      </div>
+      <div class="kpi kpi-ok">
+        <div class="kpi-label">Active / Healthy</div>
+        <div id="kpiHealthy" class="kpi-val">0</div>
+        <div class="kpi-sub">Ready to serve requests</div>
+      </div>
+      <div class="kpi kpi-warn">
+        <div class="kpi-label">Issues / Disabled</div>
+        <div id="kpiIssues" class="kpi-val">0</div>
+        <div id="kpiIssuesSub" class="kpi-sub">Needs attention or cookie refresh</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">24h Usage</div>
+        <div id="kpiUsage" class="kpi-val">0 req</div>
+        <div id="kpiTokens" class="kpi-sub">~0 tokens</div>
+      </div>
+    </section>
 
-  <div id="message" class="msg hidden" role="status"></div>
+    <div class="toolbar">
+      <button id="addBtn" class="primary" disabled>+ Add Account</button>
+      <button id="refreshBtn" disabled>Refresh List</button>
+      <div class="filter-group" role="tablist" aria-label="Filter accounts">
+        <button id="filterAll" class="filter-pill active" type="button" data-filter="all">All</button>
+        <button id="filterActive" class="filter-pill" type="button" data-filter="active">Active</button>
+        <button id="filterDisabled" class="filter-pill" type="button" data-filter="disabled">Disabled</button>
+      </div>
+      <label class="privacy"><input id="privacyToggle" type="checkbox"> Hide email addresses</label>
+    </div>
 
-  <div id="accessNote" class="panel hidden">
-    <h2>Connect to CLIProxyAPI</h2>
-    <p>No saved management key was found in this browser (for example, if “Remember password” is off). Paste your CLIProxyAPI Management Key below to connect. It is kept only in <code>sessionStorage</code> for this tab and sent only to same-origin management endpoints.</p>
-    <form id="keyForm" class="row" style="margin-bottom:10px">
-      <input id="keyInput" type="password" aria-label="CLIProxyAPI Management Key" autocomplete="off" placeholder="CLIProxyAPI Management Key">
-      <button id="keyBtn" class="primary" type="submit">Connect</button>
-    </form>
-    <div class="meta"><a href="/management.html" target="_top">Open the management panel</a></div>
-  </div>
+    <div id="oauthBanner" class="msg info hidden" role="status">CPA OAuth Login Session active — paste or import your <code>gemini.google.com</code> cookies below and click <strong>Add Account</strong> to complete login.</div>
+    <div id="message" class="msg hidden" role="status"></div>
 
-  <div id="addPanel" class="panel hidden">
-    <h2>Add a Gemini Web account</h2>
-    <ol>
-      <li>Open <a href="https://gemini.google.com/app" target="_blank" rel="noopener noreferrer">gemini.google.com</a> while signed in and open DevTools (<code>F12</code> → <strong>Network</strong>).</li>
-      <li>Select a <code>batchexecute?rpcids=otAQ7b</code> request (or refresh the page) and copy the full <code>Cookie</code> request header — or export <code>{"cookie": "..."}</code> JSON from a browser cookie extension.</li>
-      <li>Paste the cookies below and submit. Once added, <code>cliproxy-gemini-web</code> validates the session and automatically rotates <code>__Secure-1PSIDTS</code> in the background.</li>
-    </ol>
-    <form id="addForm">
-      <div class="form-grid">
-        <div class="field">
-          <label for="addEmail">Account Name / Email (optional)</label>
-          <input id="addEmail" type="text" autocomplete="off" placeholder="user@example.com or work">
+    <div id="accessNote" class="panel hidden">
+      <h2>Connect to CLIProxyAPI</h2>
+      <p>No saved management key was found in this browser (for example, if “Remember password” is off). Paste your CLIProxyAPI Management Key below to connect. It is kept only in <code>sessionStorage</code> for this tab and sent only to same-origin management endpoints.</p>
+      <form id="keyForm" class="row" style="margin-bottom:10px">
+        <input id="keyInput" type="password" aria-label="CLIProxyAPI Management Key" autocomplete="off" placeholder="CLIProxyAPI Management Key">
+        <button id="keyBtn" class="primary" type="submit">Connect</button>
+      </form>
+      <div class="meta"><a href="/management.html" target="_top">Open the management panel</a></div>
+    </div>
+
+    <div id="addPanel" class="panel hidden">
+      <h2>Add a Gemini Web Account</h2>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">1</div>
+          <div class="step-title">Open Gemini Web</div>
+          <p>Sign in at <a href="https://gemini.google.com/app" target="_blank" rel="noopener noreferrer">gemini.google.com</a> and open DevTools (<code>F12</code> → <strong>Network</strong>).</p>
         </div>
-        <div class="field">
-          <label for="addAuthUser">Auth User slot (optional)</label>
-          <input id="addAuthUser" type="text" autocomplete="off" placeholder="0, 1, 2… (blank for default)">
+        <div class="step">
+          <div class="step-num">2</div>
+          <div class="step-title">Copy or Export Cookies</div>
+          <p>Copy the full <code>Cookie</code> header from any <code>batchexecute</code> request, <strong>or</strong> export a <code>.json</code> file from Cookie-Editor.</p>
         </div>
-        <div class="field">
-          <label for="addMode">Mode</label>
-          <select id="addMode">
-            <option value="authenticated">Authenticated (Cookies)</option>
-            <option value="anonymous">Anonymous</option>
-          </select>
+        <div class="step">
+          <div class="step-num">3</div>
+          <div class="step-title">Auto Validation &amp; Rotation</div>
+          <p>Paste or drop your file below. The plugin validates the session with Google and rotates <code>__Secure-1PSIDTS</code> automatically in the background.</p>
         </div>
       </div>
-      <div id="addCookiesWrap" class="field field-block">
-        <label for="addCookies">Cookies (full <code>Cookie</code> header or <code>{"cookie": "..."}</code> JSON)</label>
-        <textarea id="addCookies" spellcheck="false" autocomplete="off" placeholder="__Secure-1PSID=...; __Secure-1PSIDTS=..."></textarea>
-      </div>
-      <div class="row">
-        <button id="addSubmitBtn" class="primary" type="submit">Add account</button>
-        <button id="addCancelBtn" type="button">Cancel</button>
-      </div>
-      <div id="addStatus" class="meta" role="status" style="margin-top:8px"></div>
-    </form>
-  </div>
 
-  <p id="summary" class="summary" role="status"></p>
-  <div id="accounts" class="accounts"></div>
+      <form id="addForm">
+        <div class="form-grid">
+          <div class="field">
+            <label for="addEmail">Account Name / Email (optional)</label>
+            <input id="addEmail" type="text" autocomplete="off" placeholder="user@gmail.com or personal">
+            <span class="hint">Leave blank to auto-generate a credential filename.</span>
+          </div>
+          <div class="field">
+            <label for="addAuthUser">Google Account Slot / auth_user (optional: 0, 1, 2)</label>
+            <input id="addAuthUser" type="text" autocomplete="off" placeholder="0, 1, 2… (blank for default)">
+            <span class="hint">For multi-account Google login, use <code>2</code> for <code>/u/2/</code>.</span>
+          </div>
+          <div class="field">
+            <label for="addMode">Connection Mode</label>
+            <select id="addMode">
+              <option value="authenticated">Authenticated (Cookies)</option>
+              <option value="anonymous">Anonymous</option>
+            </select>
+            <span class="hint">Cookies are recommended for Pro/Ultra models and persistent chats.</span>
+          </div>
+        </div>
 
-  <dialog id="removeDialog" class="panel" aria-labelledby="removeTitle" aria-describedby="removeHelp">
-    <h2 id="removeTitle">Remove account?</h2>
-    <p id="removeHelp">This permanently deletes the account credential file from CLIProxyAPI’s auth directory. Disable the account instead if you only want to keep it out of rotation.</p>
-    <form method="dialog" class="row">
-      <button value="keep" autofocus>Keep account</button>
-      <button value="remove" class="danger">Remove account</button>
-    </form>
-  </dialog>
+        <div id="addCookiesWrap" class="field-block">
+          <div id="addDropzone" class="dropzone">
+            <div class="dropzone-text">
+              <strong>Drop or Choose a Cookie File (.json / .txt)</strong>
+              <span>Supports Cookie-Editor arrays (<code>[{"name":"__Secure-1PSID",...}]</code>), <code>{"cookie":"..."}</code>, <code>{"secure_1psid":"..."}</code>, or raw <code>Cookie:</code> headers.</span>
+              <div id="addFileStatus" class="dropzone-status hidden"></div>
+            </div>
+            <div>
+              <input id="addFileInput" type="file" accept=".json,application/json,.txt" class="hidden">
+              <button id="addFileBtn" type="button" class="sm">Choose File (.json / .txt)</button>
+            </div>
+          </div>
 
-  <details>
-    <summary>How Gemini Web accounts and cookie rotation work</summary>
-    <p>Each account is stored as a <code>gemini-web-*.json</code> credential file in CLIProxyAPI’s auth directory. Raw cookies are never returned to the browser after saving — only a redacted SHA-256 fingerprint is displayed.</p>
-    <p>Authenticated accounts automatically rotate <code>__Secure-1PSIDTS</code> in the background and discover all Gemini models available to that account. You can also click <strong>Refresh / Rotate</strong> on any card to test connectivity and rotate cookies immediately.</p>
-  </details>
-</main>
+          <div class="field">
+            <label for="addCookies">Cookies (Cookie header or JSON)</label>
+            <textarea id="addCookies" spellcheck="false" autocomplete="off" placeholder="__Secure-1PSID=...; __Secure-1PSIDTS=..."></textarea>
+          </div>
+        </div>
+
+        <div class="row">
+          <button id="addSubmitBtn" class="primary" type="submit">Add Account</button>
+          <button id="addCancelBtn" type="button">Cancel</button>
+        </div>
+        <div id="addStatus" class="meta" role="status" style="margin-top:8px"></div>
+      </form>
+    </div>
+
+    <div id="accounts" class="accounts"></div>
+
+    <dialog id="removeDialog" class="panel" aria-labelledby="removeTitle" aria-describedby="removeHelp">
+      <h2 id="removeTitle">Remove account?</h2>
+      <p id="removeHelp">This permanently deletes the account credential file from CLIProxyAPI’s auth directory. Use “Disable” instead if you only want to pause rotation temporarily.</p>
+      <form method="dialog" class="row" style="justify-content:flex-end">
+        <button value="keep" autofocus>Keep Account</button>
+        <button value="remove" class="danger">Remove Account</button>
+      </form>
+    </dialog>
+
+    <details class="info-footer">
+      <summary>How Gemini Web accounts, cookie rotation, and security work</summary>
+      <p>Each account is stored as a separate <code>gemini-web-*.json</code> credential file in CLIProxyAPI’s auth directory. Raw cookies are never sent back to the browser after saving — only a redacted SHA-256 fingerprint is shown.</p>
+      <p>Authenticated accounts automatically rotate <code>__Secure-1PSIDTS</code> in the background, discover available models, and pin multi-turn conversations to the same Google account and Gemini Web chat (<code>cid</code>).</p>
+    </details>
+  </main>
+</div>
 
 <script>
 (() => {
@@ -175,12 +574,14 @@
   const LEGACY_ENC_PREFIX = 'enc::v1::';
   const SESSION_KEY_STORE = 'gemini-web-mgmt-key';
   const PRIVACY_STORE = 'gemini-web-accounts-hide-email';
+  const loginState = new URLSearchParams(window.location.search).get('login_state') || '';
   const $ = (id) => document.getElementById(id);
 
   let report = null;
   let message = null;
   let pendingRemoval = null;
   let editingFile = null;
+  let activeFilter = 'all';
   let loading = false;
   let mutating = false;
   let disconnected = false;
@@ -188,7 +589,7 @@
   try { hideEmail = localStorage.getItem(PRIVACY_STORE) === '1'; } catch (_) {}
   $('privacyToggle').checked = hideEmail;
 
-  // Compatibility for same-origin panels with "remember password" enabled.
+  // Same-origin panel "remember password" compatibility.
   function deobfuscate(raw) {
     if (!raw) return raw;
     const legacy = raw.startsWith(LEGACY_ENC_PREFIX);
@@ -253,16 +654,89 @@
     return data;
   }
 
+  function parseImportedCookieText(rawText) {
+    const trimmed = (rawText || '').trim();
+    if (!trimmed) return { header: '', count: 0, error: 'The selected file is empty.' };
+
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        // 1. Cookie-Editor array format: [{"name": "...", "value": "..."}, ...]
+        if (Array.isArray(parsed)) {
+          const pairs = [];
+          for (const item of parsed) {
+            if (item && typeof item.name === 'string' && typeof item.value === 'string' && item.name.trim()) {
+              pairs.push(`${item.name.trim()}=${item.value}`);
+            }
+          }
+          if (pairs.length > 0) return { header: pairs.join('; '), count: pairs.length };
+          return { header: '', count: 0, error: 'No valid name/value cookie entries found in JSON array.' };
+        }
+        // 2. Object formats: {"cookie": "..."}, {"cookies": "..."}, {"secure_1psid": "...", "secure_1psidts": "..."}
+        if (parsed && typeof parsed === 'object') {
+          const strVal = parsed.cookie || parsed.cookies || parsed.Cookie || parsed.Cookies;
+          if (typeof strVal === 'string' && strVal.trim()) {
+            const cleaned = strVal.trim().replace(/^cookie:\s*/i, '');
+            const count = cleaned.split(';').map((s) => s.trim()).filter((s) => s.includes('=')).length;
+            return { header: cleaned, count: Math.max(count, 1) };
+          }
+          const psid = parsed.secure_1psid || parsed['__Secure-1PSID'] || '';
+          const psidts = parsed.secure_1psidts || parsed['__Secure-1PSIDTS'] || '';
+          const pairs = [];
+          if (typeof psid === 'string' && psid.trim()) pairs.push(`__Secure-1PSID=${psid.trim()}`);
+          if (typeof psidts === 'string' && psidts.trim()) pairs.push(`__Secure-1PSIDTS=${psidts.trim()}`);
+          if (pairs.length > 0) return { header: pairs.join('; '), count: pairs.length };
+          return { header: '', count: 0, error: 'No cookie or secure_1psid fields found in JSON object.' };
+        }
+      } catch (_) {
+        return { header: '', count: 0, error: 'Invalid JSON file.' };
+      }
+    }
+
+    // 3. Raw Cookie header text
+    const cleaned = trimmed.replace(/^cookie:\s*/i, '');
+    const count = cleaned.split(';').map((s) => s.trim()).filter((s) => s.includes('=')).length;
+    if (count === 0) return { header: '', count: 0, error: 'No valid name=value cookies found in file.' };
+    return { header: cleaned, count };
+  }
+
+  function handleCookieFile(file, targetTextarea, statusNode) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = parseImportedCookieText(String(reader.result || ''));
+      if (result.error) {
+        if (statusNode) {
+          statusNode.textContent = result.error;
+          statusNode.className = 'dropzone-status err';
+        }
+        return;
+      }
+      targetTextarea.value = result.header;
+      if (statusNode) {
+        statusNode.textContent = `Detected ${result.count} cookie${result.count === 1 ? '' : 's'} from ${file.name}.`;
+        statusNode.className = 'dropzone-status';
+      }
+    };
+    reader.onerror = () => {
+      if (statusNode) {
+        statusNode.textContent = 'Could not read the selected file.';
+        statusNode.className = 'dropzone-status err';
+      }
+    };
+    reader.readAsText(file);
+  }
+
   function showMessage(text = '', kind = '', detail = '') {
     message = { text, kind, detail };
     renderMessage();
   }
 
   function renderMessage() {
-    const el = $('message');
-    el.textContent = message ? [message.text, hideEmail ? '' : message.detail].filter(Boolean).join(' ') : '';
-    el.className = 'msg ' + (message?.kind || '');
-    el.classList.toggle('hidden', !el.textContent);
+    const node = $('message');
+    node.textContent = message ? [message.text, hideEmail ? '' : message.detail].filter(Boolean).join(' ') : '';
+    node.className = 'msg ' + (message?.kind || '');
+    node.classList.toggle('hidden', !node.textContent);
   }
 
   function disconnect(clearSession = false) {
@@ -280,7 +754,7 @@
   function reportError(text, error) {
     if (error && error.auth) {
       disconnect(true);
-      showMessage('Authentication failed. Please check your management key.', 'error');
+      showMessage('Authentication failed. Please check your CLIProxyAPI management key.', 'error');
     } else {
       showMessage(text, 'error', error?.message || '');
     }
@@ -302,7 +776,7 @@
   }
 
   function accountLabel(acc, index) {
-    if (hideEmail) return `Account ${index + 1}`;
+    if (hideEmail) return `Account #${index + 1}`;
     return acc.label || acc.email || acc.file;
   }
 
@@ -312,13 +786,21 @@
     return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
   }
 
+  function formatTier(tier, anonymous) {
+    if (tier) return tier;
+    return anonymous ? 'Anonymous' : 'Unknown';
+  }
+
   function accountCard(acc, index) {
     const who = accountLabel(acc, index);
     const statusBadge = acc.disabled
       ? el('span', { class: 'badge off' }, 'Disabled')
-      : acc.healthy
-        ? el('span', { class: 'badge ok' }, 'Healthy')
-        : el('span', { class: 'badge bad' }, 'Unhealthy');
+      : acc.rate_limited
+        ? el('span', { class: 'badge warn' }, 'Rate-Limited')
+        : acc.healthy
+          ? el('span', { class: 'badge ok' }, 'Healthy')
+          : el('span', { class: 'badge bad' }, 'Unhealthy');
+
     const modeBadge = acc.anonymous
       ? el('span', { class: 'badge anon' }, 'Anonymous')
       : el('span', { class: 'badge mode' }, 'Authenticated');
@@ -333,13 +815,15 @@
 
     const busy = loading || mutating;
     const refreshBtn = el('button', {
-      'aria-label': `Refresh and rotate ${who}`,
+      class: 'sm',
+      'aria-label': `Refresh session for ${who}`,
       disabled: busy || acc.disabled,
       onclick: () => refreshAccount(acc),
-    }, 'Refresh / Rotate');
+    }, 'Refresh Session');
 
     const isEditing = editingFile === acc.file;
     const cookiesBtn = el('button', {
+      class: 'sm',
       'aria-label': `Update cookies for ${who}`,
       disabled: busy,
       onclick: () => {
@@ -350,22 +834,20 @@
 
     const toggleLabel = acc.disabled ? 'Enable' : 'Disable';
     const toggleBtn = el('button', {
+      class: 'sm',
       'aria-label': `${toggleLabel} ${who}`,
       disabled: busy,
       onclick: () => setDisabled(acc, !acc.disabled),
     }, toggleLabel);
 
     const removeBtn = el('button', {
-      class: 'danger',
+      class: 'sm danger',
       'aria-label': `Remove ${who}`,
       disabled: busy,
       onclick: () => askToRemove(acc, index),
     }, 'Remove');
 
-    const modelsList = Array.isArray(acc.models) ? acc.models : [];
-    const modelCount = typeof acc.model_count === 'number' ? acc.model_count : modelsList.length;
-
-    const tierName = acc.tier || (acc.anonymous ? 'Anonymous' : 'Unknown');
+    const tierName = formatTier(acc.tier, acc.anonymous);
     const req1h = typeof acc.requests_1h === 'number' ? acc.requests_1h : 0;
     const req24h = typeof acc.requests_24h === 'number' ? acc.requests_24h : 0;
     const tok24h = typeof acc.tokens_24h === 'number' ? acc.tokens_24h : 0;
@@ -375,7 +857,10 @@
     const quotaParts = [
       el('span', { class: 'badge tier' }, `Tier: ${tierName}`),
       acc.policy ? el('span', { class: 'mono' }, acc.policy) : null,
-      el('span', {}, `1h: `, el('strong', {}, `${req1h} req`), ` · 24h: `, el('strong', {}, `${req24h} req`), ` (~${tok24h.toLocaleString()} tokens)`),
+      el('span', {},
+        '1h: ', el('strong', {}, `${req1h} req`),
+        ' · 24h: ', el('strong', {}, `${req24h} req`),
+        ` (~${tok24h.toLocaleString()} tokens)`),
     ];
     if (acc.rate_limited) {
       quotaParts.push(el('span', { class: 'quota-warn' },
@@ -387,9 +872,13 @@
     }
     const quotaStrip = el('div', { class: 'quota-strip' }, ...quotaParts);
 
-    const modelsBlock = el('div', { class: 'models-section' },
-      el('div', { class: 'models-label' },
-        modelCount > 0 ? `Discovered models (${modelCount})` : 'No models discovered yet — click Refresh / Rotate to probe.'),
+    const modelsList = Array.isArray(acc.models) ? acc.models : [];
+    const modelCount = typeof acc.model_count === 'number' ? acc.model_count : modelsList.length;
+    const modelsBlock = el('details', { class: 'models-details', open: modelsList.length > 0 && modelsList.length <= 8 },
+      el('summary', {},
+        modelCount > 0
+          ? `Discovered Models (${modelCount})`
+          : 'No models discovered yet — click “Refresh Session” to probe'),
       modelsList.length
         ? el('div', { class: 'models' }, ...modelsList.map((m) => el('span', { class: 'model-chip' }, m)))
         : null,
@@ -405,16 +894,36 @@
       const authUserInput = el('input', {
         type: 'text',
         autocomplete: 'off',
-        placeholder: 'Auth user slot (e.g. 0, 1, 2)',
+        placeholder: 'Google account slot / auth_user (e.g. 0, 1, 2)',
         value: acc.auth_user || '',
       });
-      const saveBtn = el('button', { class: 'primary', type: 'submit', disabled: busy }, 'Save & Validate');
+      const inlineFileStatus = el('div', { class: 'dropzone-status hidden' });
+      const inlineFileInput = el('input', {
+        type: 'file',
+        accept: '.json,application/json,.txt',
+        class: 'hidden',
+        onchange: () => {
+          if (inlineFileInput.files && inlineFileInput.files[0]) {
+            handleCookieFile(inlineFileInput.files[0], cookiesInput, inlineFileStatus);
+            inlineFileInput.value = '';
+          }
+        },
+      });
+      const inlineFileBtn = el('button', {
+        type: 'button',
+        class: 'sm',
+        onclick: () => inlineFileInput.click(),
+      }, 'Import .json / .txt');
+
+      const saveBtn = el('button', { class: 'primary sm', type: 'submit', disabled: busy }, 'Save & Validate');
       const cancelBtn = el('button', {
+        class: 'sm',
         type: 'button',
         disabled: busy,
         onclick: () => { editingFile = null; render(); },
       }, 'Cancel');
-      const form = el('form', {
+
+      inlineEditor = el('form', {
         class: 'inline-editor',
         onsubmit: (ev) => {
           ev.preventDefault();
@@ -422,17 +931,19 @@
         },
       },
         el('div', { class: 'field field-block' },
-          el('label', {}, 'Fresh Cookies'),
+          el('div', { class: 'row', style: 'justify-content:space-between' },
+            el('label', {}, 'Fresh Cookies'),
+            el('div', {}, inlineFileInput, inlineFileBtn)),
+          inlineFileStatus,
           cookiesInput),
         el('div', { class: 'row' },
           authUserInput,
           saveBtn,
           cancelBtn),
       );
-      inlineEditor = form;
     }
 
-    return el('div', { class: 'account' },
+    return el('article', { class: 'account' + (acc.disabled ? ' is-disabled' : '') },
       el('header', {},
         el('div', {},
           el('div', { class: 'who' }, el('span', {}, who), statusBadge, modeBadge),
@@ -445,32 +956,72 @@
     );
   }
 
+  function renderKPIs(accounts) {
+    const grid = $('kpiGrid');
+    if (!report || disconnected) {
+      grid.classList.add('hidden');
+      return;
+    }
+    grid.classList.remove('hidden');
+    const total = accounts.length;
+    const healthy = accounts.filter((a) => !a.disabled && a.healthy && !a.rate_limited).length;
+    const issues = total - healthy;
+    const req24h = accounts.reduce((sum, a) => sum + (typeof a.requests_24h === 'number' ? a.requests_24h : 0), 0);
+    const tok24h = accounts.reduce((sum, a) => sum + (typeof a.tokens_24h === 'number' ? a.tokens_24h : 0), 0);
+    const disabledCount = accounts.filter((a) => a.disabled).length;
+
+    $('kpiTotal').textContent = String(total);
+    $('kpiHealthy').textContent = String(healthy);
+    $('kpiIssues').textContent = String(issues);
+    $('kpiIssuesSub').textContent = disabledCount > 0
+      ? `${disabledCount} disabled · ${Math.max(0, issues - disabledCount)} unhealthy`
+      : 'Needs attention or cookie refresh';
+    $('kpiUsage').textContent = `${req24h.toLocaleString()} req`;
+    $('kpiTokens').textContent = `~${tok24h.toLocaleString()} tokens`;
+  }
+
   function render() {
     const list = $('accounts');
     $('accessNote').classList.toggle('hidden', !disconnected);
     $('addBtn').disabled = disconnected || loading || mutating;
     $('refreshBtn').disabled = disconnected || loading || mutating;
-    $('refreshBtn').textContent = loading ? 'Refreshing…' : 'Refresh';
+    $('refreshBtn').textContent = loading ? 'Refreshing…' : 'Refresh List';
     list.setAttribute('aria-busy', String(loading));
 
+    for (const pill of document.querySelectorAll('.filter-pill')) {
+      pill.classList.toggle('active', pill.dataset.filter === activeFilter);
+    }
+
     if (!report) {
-      $('summary').textContent = loading && !disconnected ? 'Loading accounts…' : '';
-      list.replaceChildren();
+      renderKPIs([]);
+      list.replaceChildren(loading && !disconnected
+        ? el('div', { class: 'empty-state' }, 'Loading accounts…')
+        : '');
       return;
     }
 
     const accounts = Array.isArray(report.accounts) ? report.accounts : [];
-    const disabled = accounts.filter((a) => a.disabled).length;
-    const healthy = accounts.filter((a) => !a.disabled && a.healthy).length;
-    const unhealthy = accounts.length - disabled - healthy;
+    renderKPIs(accounts);
 
-    $('summary').textContent = accounts.length
-      ? `${healthy} healthy · ${unhealthy} unhealthy · ${disabled} disabled`
-      : '';
+    const filtered = accounts
+      .map((acc, idx) => ({ acc, idx }))
+      .filter(({ acc }) => {
+        if (activeFilter === 'active') return !acc.disabled;
+        if (activeFilter === 'disabled') return Boolean(acc.disabled);
+        return true;
+      });
 
-    list.replaceChildren(...(accounts.length
-      ? accounts.map(accountCard)
-      : [el('div', { class: 'empty-state' }, 'No Gemini Web accounts yet. Click “Add account” to configure one.')]));
+    if (accounts.length === 0) {
+      list.replaceChildren(el('div', { class: 'empty-state' },
+        'No Gemini Web accounts yet. Click “+ Add Account” to configure one.'));
+      return;
+    }
+    if (filtered.length === 0) {
+      list.replaceChildren(el('div', { class: 'empty-state' },
+        'No accounts match the selected filter.'));
+      return;
+    }
+    list.replaceChildren(...filtered.map(({ acc, idx }) => accountCard(acc, idx)));
   }
 
   async function load() {
@@ -494,7 +1045,7 @@
   async function refreshAccount(acc) {
     if (mutating || loading || disconnected) return;
     mutating = true;
-    showMessage(`Refreshing and rotating session for ${hideEmail ? 'account' : (acc.label || acc.email || acc.file)}…`);
+    showMessage(`Refreshing and rotating session for ${hideEmail ? 'account' : (acc.label || acc.email || acc.file)}…`, 'info');
     render();
     try {
       const res = await directRequest('POST', '/v0/management/gemini-web/refresh', { account: acc.file });
@@ -515,23 +1066,30 @@
   async function updateAccountCookies(acc, rawCookies, authUser) {
     const cookies = (rawCookies || '').trim();
     if (!cookies) {
-      showMessage('Please paste cookies before saving.', 'error');
+      showMessage('Please paste or import cookies before saving.', 'error');
       return;
     }
     if (mutating || loading || disconnected) return;
     mutating = true;
-    showMessage('Validating cookies with Google…');
+    showMessage('Validating cookies with Google…', 'info');
     render();
     try {
-      await directRequest('POST', '/v0/management/gemini-web/cookies', {
+      const body = {
         account: acc.file,
         cookies,
         auth_user: (authUser || '').trim(),
         anonymous: false,
-      });
+      };
+      if (loginState) body.login_state = loginState;
+      await directRequest('POST', '/v0/management/gemini-web/cookies', body);
       if (disconnected) return;
       editingFile = null;
-      showMessage('Cookies updated and validated successfully.', 'ok');
+      if (loginState) {
+        $('oauthBanner').classList.add('hidden');
+        showMessage('OAuth login completed! You can close this tab and return to CLIProxyAPI.', 'ok');
+      } else {
+        showMessage('Cookies updated and validated successfully.', 'ok');
+      }
       mutating = false;
       await load();
       return;
@@ -598,16 +1156,19 @@
     $('addCookiesWrap').classList.toggle('hidden', isAnon);
   }
 
-  function openAddPanel() {
+  function openAddPanel(focusCookies = false) {
     showMessage('');
     $('addEmail').value = '';
     $('addAuthUser').value = '';
     $('addMode').value = 'authenticated';
     $('addCookies').value = '';
     $('addStatus').textContent = '';
+    $('addFileStatus').textContent = '';
+    $('addFileStatus').classList.add('hidden');
     syncAddMode();
     $('addPanel').classList.remove('hidden');
-    $('addEmail').focus();
+    if (focusCookies) $('addCookies').focus();
+    else $('addEmail').focus();
   }
 
   function closeAddPanel() {
@@ -624,7 +1185,7 @@
     const cookies = $('addCookies').value.trim();
 
     if (!anonymous && !cookies) {
-      $('addStatus').textContent = 'Please paste your Gemini Web cookies or switch to Anonymous mode.';
+      $('addStatus').textContent = 'Please paste or import your Gemini Web cookies, or switch to Anonymous mode.';
       return;
     }
 
@@ -633,16 +1194,23 @@
     $('addStatus').textContent = anonymous ? 'Saving anonymous account…' : 'Validating cookies with Google…';
     render();
     try {
-      const res = await directRequest('POST', '/v0/management/gemini-web/cookies', {
+      const payload = {
         account: email,
         email,
         auth_user: authUser,
         anonymous,
         cookies: anonymous ? '' : cookies,
-      });
+      };
+      if (loginState) payload.login_state = loginState;
+      const res = await directRequest('POST', '/v0/management/gemini-web/cookies', payload);
       if (disconnected) return;
       closeAddPanel();
-      showMessage(res?.message || 'Account added successfully.', 'ok');
+      if (loginState) {
+        $('oauthBanner').classList.add('hidden');
+        showMessage('OAuth login completed! You can close this tab and return to CLIProxyAPI.', 'ok');
+      } else {
+        showMessage(res?.message || 'Account added successfully.', 'ok');
+      }
       mutating = false;
       await load();
       return;
@@ -656,6 +1224,36 @@
     }
   }
 
+  // Drag & Drop + File Picker for Add Account
+  const dropzone = $('addDropzone');
+  $('addFileBtn').addEventListener('click', () => $('addFileInput').click());
+  $('addFileInput').addEventListener('change', () => {
+    if ($('addFileInput').files && $('addFileInput').files[0]) {
+      handleCookieFile($('addFileInput').files[0], $('addCookies'), $('addFileStatus'));
+      $('addFileInput').value = '';
+    }
+  });
+  dropzone.addEventListener('dragover', (ev) => {
+    ev.preventDefault();
+    dropzone.classList.add('dragover');
+  });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+  dropzone.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    dropzone.classList.remove('dragover');
+    if (ev.dataTransfer?.files && ev.dataTransfer.files[0]) {
+      handleCookieFile(ev.dataTransfer.files[0], $('addCookies'), $('addFileStatus'));
+    }
+  });
+
+  // Filter Pills
+  for (const pill of document.querySelectorAll('.filter-pill')) {
+    pill.addEventListener('click', () => {
+      activeFilter = pill.dataset.filter || 'all';
+      render();
+    });
+  }
+
   $('keyForm').addEventListener('submit', (ev) => {
     ev.preventDefault();
     const key = $('keyInput').value.trim();
@@ -664,7 +1262,9 @@
     $('keyInput').value = '';
     disconnected = false;
     showMessage('');
-    void load();
+    void load().then(() => {
+      if (loginState && !disconnected) openAddPanel(true);
+    });
   });
 
   $('privacyToggle').addEventListener('change', () => {
@@ -674,15 +1274,23 @@
     render();
   });
 
-  $('addBtn').addEventListener('click', openAddPanel);
+  $('addBtn').addEventListener('click', () => openAddPanel(false));
   $('addCancelBtn').addEventListener('click', closeAddPanel);
   $('addMode').addEventListener('change', syncAddMode);
   $('addForm').addEventListener('submit', submitAddForm);
   $('refreshBtn').addEventListener('click', () => { showMessage(''); void load(); });
   $('removeDialog').addEventListener('close', () => { void confirmRemoval(); });
 
-  if (panelKey()) void load();
-  else disconnect(false);
+  if (loginState) {
+    $('oauthBanner').classList.remove('hidden');
+  }
+  if (panelKey()) {
+    void load().then(() => {
+      if (loginState && !disconnected) openAddPanel(true);
+    });
+  } else {
+    disconnect(false);
+  }
 })();
 </script>
 </body>
