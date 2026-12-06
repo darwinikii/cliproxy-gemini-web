@@ -100,6 +100,8 @@ type Client struct {
 	anonymous              bool
 	tierName               string
 	policy                 string
+	lastUsageInfo          *GeminiUsageInfo
+	lastUsageAt            time.Time
 
 	autoRefresh      bool
 	refreshInterval  time.Duration
@@ -704,6 +706,82 @@ func (c *Client) GetAccountTier() (string, string) {
 		return "Anonymous", ""
 	}
 	return c.tierName, c.policy
+}
+
+const usageInfoCacheTTL = 30 * time.Second
+
+func (c *Client) FetchUsageInfo(ctx context.Context) (*GeminiUsageInfo, error) {
+	if c == nil || c.anonymous {
+		return nil, nil
+	}
+
+	c.mu.RLock()
+	if c.lastUsageInfo != nil && time.Since(c.lastUsageAt) < usageInfoCacheTTL {
+		cached := c.lastUsageInfo
+		c.mu.RUnlock()
+		return cached, nil
+	}
+	cookieHeader := c.cookieHeader
+	if cookieHeader == "" {
+		cookieHeader = c.configuredCookieHeader
+	}
+	authUser := c.authUser
+	c.mu.RUnlock()
+
+	if strings.TrimSpace(cookieHeader) == "" {
+		return nil, nil
+	}
+
+	usageURL := "https://gemini.google.com/usage?hl=en"
+	if authUser != "" {
+		usageURL = fmt.Sprintf("https://gemini.google.com/u/%s/usage?hl=en", url.PathEscape(authUser))
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, usageURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Cookie", cookieHeader)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+
+	plainClient := &http.Client{
+		Transport: c.httpClient.Transport,
+		Timeout:   12 * time.Second,
+	}
+	resp, err := plainClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("usage page returned status %d", resp.StatusCode)
+	}
+
+	var reader io.ReadCloser = resp.Body
+	if strings.Contains(resp.Header.Get("Content-Encoding"), "gzip") {
+		if gz, errGz := gzip.NewReader(resp.Body); errGz == nil {
+			reader = gz
+			defer gz.Close()
+		}
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(reader, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+
+	info, ok := parseGeminiUsageHTML(string(bodyBytes))
+	if !ok || info == nil {
+		return nil, nil
+	}
+
+	c.mu.Lock()
+	c.lastUsageInfo = info
+	c.lastUsageAt = time.Now()
+	c.mu.Unlock()
+	return info, nil
 }
 
 func (c *Client) GetSessionInfo() map[string]string {

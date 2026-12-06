@@ -642,3 +642,42 @@ func TestHandleAccountsAnonymousAndNoCookies(t *testing.T) {
 		t.Errorf("expected no-cookie account error, got %+v", empty)
 	}
 }
+
+func TestParseGeminiUsageHTML(t *testing.T) {
+	chunk := `{"data":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.0,"remainingCredits":"2400","gxu":{"windowRefreshesAt":"2026-12-07T00:06:20.949459Z"}},{"poolType":"GXU_WEEKLY","percentageUsed":0.05053289,"remainingCredits":"45939","gxu":{"windowRefreshesAt":"2026-12-13T09:06:20.949508Z"}}]}}}`
+	preloadJSON, err := json.Marshal(map[string]any{
+		"events": []map[string]any{
+			{"kind": "chunk", "chunk": chunk},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal preload: %v", err)
+	}
+	html := `<!doctype html><html><body><script type="application/json" data-bg3-relay-preload="1">` + string(preloadJSON) + `</script></body></html>`
+
+	info, ok := parseGeminiUsageHTML(html)
+	if !ok || info == nil {
+		t.Fatal("expected parseGeminiUsageHTML to succeed")
+	}
+	if info.SubscriptionTier != "TIER1" {
+		t.Errorf("SubscriptionTier = %q, want TIER1", info.SubscriptionTier)
+	}
+	if len(info.Pools) != 2 {
+		t.Fatalf("len(Pools) = %d, want 2", len(info.Pools))
+	}
+	if info.Pools[0].PoolType != "GXU_FIVE_HOURLY" || info.Pools[0].RemainingCredits != "2400" || info.Pools[0].PercentageUsed != 0.0 {
+		t.Errorf("unexpected pool[0]: %+v", info.Pools[0])
+	}
+	if info.Pools[0].GXU == nil || info.Pools[0].GXU.WindowRefreshesAt != "2026-12-07T00:06:20.949459Z" {
+		t.Errorf("unexpected pool[0].GXU: %+v", info.Pools[0].GXU)
+	}
+	if info.Pools[1].PoolType != "GXU_WEEKLY" || info.Pools[1].RemainingCredits != "45939" {
+		t.Errorf("unexpected pool[1]: %+v", info.Pools[1])
+	}
+	if info.Pools[1].PercentageUsed < 0.05 || info.Pools[1].PercentageUsed > 0.051 {
+		t.Errorf("pool[1].PercentageUsed = %v, want ~0.05053289", info.Pools[1].PercentageUsed)
+	}
+	if info.Pools[1].GXU == nil || info.Pools[1].GXU.WindowRefreshesAt != "2026-12-13T09:06:20.949508Z" {
+		t.Errorf("unexpected pool[1].GXU: %+v", info.Pools[1].GXU)
+	}
+}

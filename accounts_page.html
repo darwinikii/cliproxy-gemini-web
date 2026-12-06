@@ -976,11 +976,31 @@
     const quotaParts = [
       el('span', { class: 'badge tier' }, `Tier: ${tierName}`),
       acc.policy ? el('span', { class: 'mono' }, acc.policy) : null,
-      el('span', {},
-        '1h: ', el('strong', {}, `${req1h} req`),
-        ' · 24h: ', el('strong', {}, `${req24h} req`),
-        ` (~${tok24h.toLocaleString()} tokens)`),
     ];
+    if (Array.isArray(acc.usage_pools) && acc.usage_pools.length > 0) {
+      for (const pool of acc.usage_pools) {
+        const pctLeft = Math.max(0, Math.min(100, (1 - (Number(pool.percentageUsed) || 0)) * 100));
+        const poolLabel = pool.poolType === 'GXU_FIVE_HOURLY'
+          ? '5h'
+          : pool.poolType === 'GXU_WEEKLY'
+            ? 'Weekly'
+            : (pool.poolType || 'Pool');
+        const creditsNum = Number(pool.remainingCredits);
+        const creditsText = pool.remainingCredits
+          ? ` (${Number.isFinite(creditsNum) ? creditsNum.toLocaleString() : pool.remainingCredits} cr)`
+          : '';
+        const resetTitle = pool.gxu?.windowRefreshesAt
+          ? `Resets ${formatTime(pool.gxu.windowRefreshesAt)}`
+          : '';
+        const badgeCls = pctLeft <= 5 ? 'badge bad' : pctLeft <= 20 ? 'badge warn' : 'badge ok';
+        quotaParts.push(el('span', { class: badgeCls, title: resetTitle },
+          `${poolLabel}: ${pctLeft.toFixed(1)}%${creditsText}`));
+      }
+    }
+    quotaParts.push(el('span', {},
+      '1h: ', el('strong', {}, `${req1h} req`),
+      ' · 24h: ', el('strong', {}, `${req24h} req`),
+      ` (~${tok24h.toLocaleString()} tokens)`));
     if (acc.rate_limited) {
       quotaParts.push(el('span', { class: 'quota-warn' },
         `Rate-limited${acc.rate_limited_until ? ' until ' + formatTime(acc.rate_limited_until) : ''}`));

@@ -440,7 +440,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			_ = client.Init(initCtx)
 			cancel()
 		}
-		return okEnvelope(buildQuotaForClient(clientKey, client))
+		return okEnvelope(buildQuotaForClient(context.Background(), clientKey, client))
 
 	case methodQuotaReset:
 		var req quotaFetchRequest

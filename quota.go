@@ -1,11 +1,125 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 )
+
+type GeminiUsagePool struct {
+	PoolType         string  `json:"poolType"`
+	PercentageUsed   float64 `json:"percentageUsed"`
+	RemainingCredits string  `json:"remainingCredits"`
+	GXU              *struct {
+		WindowRefreshesAt string `json:"windowRefreshesAt"`
+	} `json:"gxu,omitempty"`
+}
+
+type GeminiUsageInfo struct {
+	SubscriptionTier string            `json:"subscriptionTier"`
+	Pools            []GeminiUsagePool `json:"pools"`
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func extractUsageInfoFromText(text string) (*GeminiUsageInfo, bool) {
+	const marker = `"getUsageInfo":`
+	search := text
+	for {
+		idx := strings.Index(search, marker)
+		if idx < 0 {
+			return nil, false
+		}
+		after := search[idx+len(marker):]
+		brace := strings.IndexByte(after, '{')
+		if brace < 0 {
+			return nil, false
+		}
+		if end := jsonValueEnd(after, brace); end > brace {
+			var info GeminiUsageInfo
+			if err := json.Unmarshal([]byte(after[brace:end]), &info); err == nil && len(info.Pools) > 0 {
+				return &info, true
+			}
+		}
+		search = after[brace+1:]
+	}
+}
+
+func parseGeminiUsageHTML(html string) (*GeminiUsageInfo, bool) {
+	// 1. Scan <script ... data-bg3-relay-preload ...> JSON blocks
+	const preloadAttr = "data-bg3-relay-preload"
+	rest := html
+	for {
+		attrIdx := strings.Index(rest, preloadAttr)
+		if attrIdx < 0 {
+			break
+		}
+		openEnd := strings.IndexByte(rest[attrIdx:], '>')
+		if openEnd < 0 {
+			break
+		}
+		bodyStart := attrIdx + openEnd + 1
+		closeIdx := strings.Index(rest[bodyStart:], "</script>")
+		if closeIdx < 0 {
+			break
+		}
+		scriptBody := strings.TrimSpace(rest[bodyStart : bodyStart+closeIdx])
+		rest = rest[bodyStart+closeIdx+len("</script>"):]
+
+		var preload struct {
+			Events []struct {
+				Kind  string `json:"kind"`
+				Chunk string `json:"chunk"`
+			} `json:"events"`
+		}
+		if err := json.Unmarshal([]byte(scriptBody), &preload); err == nil && len(preload.Events) > 0 {
+			var chunks strings.Builder
+			for _, ev := range preload.Events {
+				if ev.Chunk != "" {
+					chunks.WriteString(ev.Chunk)
+				}
+			}
+			if info, ok := extractUsageInfoFromText(chunks.String()); ok {
+				return info, true
+			}
+		}
+		if info, ok := extractUsageInfoFromText(scriptBody); ok {
+			return info, true
+		}
+	}
+
+	// 2. Fallback: unescaped "getUsageInfo": directly in HTML
+	if info, ok := extractUsageInfoFromText(html); ok {
+		return info, true
+	}
+
+	// 3. Fallback: escaped \"getUsageInfo\": inside a JS/JSON string literal
+	const escapedMarker = `\"getUsageInfo\":`
+	if idx := strings.Index(html, escapedMarker); idx >= 0 {
+		snippet := html[idx:]
+		if len(snippet) > 65536 {
+			snippet = snippet[:65536]
+		}
+		unescaped := strings.ReplaceAll(snippet, `\"`, `"`)
+		unescaped = strings.ReplaceAll(unescaped, `\\`, `\`)
+		if info, ok := extractUsageInfoFromText(unescaped); ok {
+			return info, true
+		}
+	}
+
+	return nil, false
+}
 
 const defaultRateLimitCooldown = 15 * time.Minute
 
@@ -234,9 +348,46 @@ func getQuotaSnapshot(clientKey string, client *Client, anonymous bool) quotaSna
 	return snap
 }
 
-func buildQuotaForClient(clientKey string, client *Client) quotaFetchResponse {
+func buildQuotaForClient(ctx context.Context, clientKey string, client *Client) quotaFetchResponse {
 	anonymous := client != nil && client.anonymous
 	snap := getQuotaSnapshot(clientKey, client, anonymous)
+
+	var groups []quotaGroup
+
+	if client != nil && !client.anonymous {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		usageInfo, _ := client.FetchUsageInfo(usageCtx)
+		cancel()
+		if usageInfo != nil && len(usageInfo.Pools) > 0 {
+			usageBuckets := make([]quotaBucket, 0, len(usageInfo.Pools))
+			for _, p := range usageInfo.Pools {
+				label := p.PoolType
+				switch p.PoolType {
+				case "GXU_FIVE_HOURLY":
+					label = "5-Hour Limit"
+				case "GXU_WEEKLY":
+					label = "Weekly Limit"
+				}
+				resetTime := ""
+				if p.GXU != nil {
+					resetTime = p.GXU.WindowRefreshesAt
+				}
+				usageBuckets = append(usageBuckets, quotaBucket{
+					Window:            label,
+					RemainingFraction: clamp01(1.0 - p.PercentageUsed),
+					ResetTime:         resetTime,
+					Description:       fmt.Sprintf("%s — %.1f%% used (%s credits left)", label, p.PercentageUsed*100, p.RemainingCredits),
+				})
+			}
+			groups = append(groups, quotaGroup{
+				DisplayName: "Gemini Web — Usage Limits",
+				Buckets:     usageBuckets,
+			})
+		}
+	}
 
 	tierDesc := fmt.Sprintf("Tier: %s", snap.Tier)
 	if snap.Policy != "" {
@@ -285,12 +436,10 @@ func buildQuotaForClient(clientKey string, client *Client) quotaFetchResponse {
 		modelBuckets = append(modelBuckets, bucket)
 	}
 
-	groups := []quotaGroup{
-		{
-			DisplayName: "Gemini Web — Account Tier & Session",
-			Buckets:     []quotaBucket{sessionBucket},
-		},
-	}
+	groups = append(groups, quotaGroup{
+		DisplayName: "Gemini Web — Account Tier & Session",
+		Buckets:     []quotaBucket{sessionBucket},
+	})
 	if len(modelBuckets) > 0 {
 		groups = append(groups, quotaGroup{
 			DisplayName: "Gemini Web — Models",

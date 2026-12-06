@@ -568,11 +568,12 @@ func handleAccounts(req managementRequest) managementResponse {
 		fingerprint string
 		meta        map[string]any
 		client      *Client
+		usagePools  []GeminiUsagePool
 		errMsg      string
 	}
 
 	var records []*accountRecord
-	var toInit []*accountRecord
+	var toProbe []*accountRecord
 
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
@@ -622,9 +623,7 @@ func handleAccounts(req managementRequest) managementResponse {
 		if !anonymous {
 			rec.client = getExistingClient(cfg, meta)
 			if !disabled && hasCookies {
-				if rec.client == nil || !rec.client.IsHealthy() {
-					toInit = append(toInit, rec)
-				}
+				toProbe = append(toProbe, rec)
 			} else if !disabled && !hasCookies {
 				rec.errMsg = "No cookies configured"
 			}
@@ -632,24 +631,35 @@ func handleAccounts(req managementRequest) managementResponse {
 		records = append(records, rec)
 	}
 
-	if len(toInit) > 0 {
+	if len(toProbe) > 0 {
 		var wg sync.WaitGroup
-		for _, rec := range toInit {
+		for _, rec := range toProbe {
 			wg.Add(1)
 			go func(r *accountRecord) {
 				defer wg.Done()
-				c, err := getOrCreateClient(cfg, r.meta)
-				if err != nil {
-					r.errMsg = err.Error()
-					return
-				}
-				r.client = c
-				if c != nil && !c.IsHealthy() {
-					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-					defer cancel()
-					if initErr := c.Init(ctx); initErr != nil {
-						r.errMsg = initErr.Error()
+				if r.client == nil || !r.client.IsHealthy() {
+					c, err := getOrCreateClient(cfg, r.meta)
+					if err != nil {
+						r.errMsg = err.Error()
+						return
 					}
+					r.client = c
+					if c != nil && !c.IsHealthy() {
+						ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+						initErr := c.Init(ctx)
+						cancel()
+						if initErr != nil {
+							r.errMsg = initErr.Error()
+							return
+						}
+					}
+				}
+				if r.client != nil && r.client.IsHealthy() {
+					uCtx, uCancel := context.WithTimeout(context.Background(), 6*time.Second)
+					if uInfo, _ := r.client.FetchUsageInfo(uCtx); uInfo != nil {
+						r.usagePools = uInfo.Pools
+					}
+					uCancel()
 				}
 			}(rec)
 		}
@@ -694,6 +704,7 @@ func handleAccounts(req managementRequest) managementResponse {
 			"rate_limited":       qSnap.RateLimited,
 			"rate_limited_until": qSnap.RateLimitedUntil,
 			"downgraded_models":  qSnap.DowngradedModels,
+			"usage_pools":        rec.usagePools,
 		})
 	}
 
@@ -987,7 +998,7 @@ func handleQuota(req managementRequest) managementResponse {
 					"rate_limited":       qSnap.RateLimited,
 					"rate_limited_until": qSnap.RateLimitedUntil,
 					"downgraded_models":  qSnap.DowngradedModels,
-					"quota":              buildQuotaForClient(clientKey, client),
+					"quota":              buildQuotaForClient(context.Background(), clientKey, client),
 				})
 			}
 		}
