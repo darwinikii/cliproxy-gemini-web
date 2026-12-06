@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHandleMethodPluginRegister(t *testing.T) {
@@ -567,14 +569,11 @@ func TestHandleMethodQuota(t *testing.T) {
 	if err := json.Unmarshal(env.Result, &fetchResp); err != nil {
 		t.Fatalf("unmarshal quota.fetch: %v", err)
 	}
-	if len(fetchResp.Groups) != 2 {
-		t.Fatalf("expected 2 quota groups, got %d", len(fetchResp.Groups))
+	if len(fetchResp.Groups) != 1 {
+		t.Fatalf("expected 1 fallback quota group for anonymous account, got %d", len(fetchResp.Groups))
 	}
-	if fetchResp.Groups[0].DisplayName != "Gemini Web — Account Tier & Session" {
-		t.Errorf("Groups[0].DisplayName = %q, want %q", fetchResp.Groups[0].DisplayName, "Gemini Web — Account Tier & Session")
-	}
-	if fetchResp.Groups[1].DisplayName != "Gemini Web — Models" {
-		t.Errorf("Groups[1].DisplayName = %q, want %q", fetchResp.Groups[1].DisplayName, "Gemini Web — Models")
+	if !strings.HasPrefix(fetchResp.Groups[0].DisplayName, "Gemini Web —") {
+		t.Errorf("Groups[0].DisplayName = %q, want prefix %q", fetchResp.Groups[0].DisplayName, "Gemini Web —")
 	}
 
 	// quota.reset
@@ -679,5 +678,63 @@ func TestParseGeminiUsageHTML(t *testing.T) {
 	}
 	if info.Pools[1].GXU == nil || info.Pools[1].GXU.WindowRefreshesAt != "2026-12-13T09:06:20.949508Z" {
 		t.Errorf("unexpected pool[1].GXU: %+v", info.Pools[1].GXU)
+	}
+}
+
+func TestBuildQuotaForClientRealUsagePools(t *testing.T) {
+	c, err := NewClient(defaultConfig(), false)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	c.mu.Lock()
+	c.healthy = true
+	c.tierName = "Pro"
+	c.policy = "neon_pro_policy"
+	c.cachedModels = []geminiModel{
+		{ModelInfo: ModelInfo{ID: "gemini-4-neon"}},
+		{ModelInfo: ModelInfo{ID: "gemini-4-hydrogen"}},
+	}
+	c.lastUsageInfo = &GeminiUsageInfo{
+		SubscriptionTier: "TIER1",
+		Pools: []GeminiUsagePool{
+			{
+				PoolType:         "GXU_FIVE_HOURLY",
+				PercentageUsed:   0.25,
+				RemainingCredits: "1800",
+				GXU: &struct {
+					WindowRefreshesAt string `json:"windowRefreshesAt"`
+				}{WindowRefreshesAt: "2026-12-07T00:06:20Z"},
+			},
+			{
+				PoolType:         "GXU_WEEKLY",
+				PercentageUsed:   0.10,
+				RemainingCredits: "45000",
+				GXU: &struct {
+					WindowRefreshesAt string `json:"windowRefreshesAt"`
+				}{WindowRefreshesAt: "2026-12-13T09:06:20Z"},
+			},
+		},
+	}
+	c.lastUsageAt = time.Now()
+	c.mu.Unlock()
+
+	resp := buildQuotaForClient(context.Background(), "test-real-pools", c)
+	if len(resp.Groups) != 1 {
+		t.Fatalf("expected 1 group (no fake 100%% session/model groups), got %d: %+v", len(resp.Groups), resp.Groups)
+	}
+	if resp.Groups[0].DisplayName != "Gemini Web — Pro" {
+		t.Errorf("DisplayName = %q, want %q", resp.Groups[0].DisplayName, "Gemini Web — Pro")
+	}
+	buckets := resp.Groups[0].Buckets
+	if len(buckets) != 2 {
+		t.Fatalf("expected 2 usage buckets, got %d", len(buckets))
+	}
+	if buckets[0].Window != "5h" || buckets[0].RemainingFraction != 0.75 || buckets[0].ResetTime != "2026-12-07T00:06:20Z" {
+		t.Errorf("unexpected 5h bucket: %+v", buckets[0])
+	}
+	if buckets[1].Window != "weekly" || buckets[1].RemainingFraction != 0.90 || buckets[1].ResetTime != "2026-12-13T09:06:20Z" {
+		t.Errorf("unexpected weekly bucket: %+v", buckets[1])
 	}
 }

@@ -364,11 +364,14 @@ func buildQuotaForClient(ctx context.Context, clientKey string, client *Client) 
 		if usageInfo != nil && len(usageInfo.Pools) > 0 {
 			usageBuckets := make([]quotaBucket, 0, len(usageInfo.Pools))
 			for _, p := range usageInfo.Pools {
+				window := p.PoolType
 				label := p.PoolType
 				switch p.PoolType {
 				case "GXU_FIVE_HOURLY":
+					window = "5h"
 					label = "5-Hour Limit"
 				case "GXU_WEEKLY":
+					window = "weekly"
 					label = "Weekly Limit"
 				}
 				resetTime := ""
@@ -376,74 +379,73 @@ func buildQuotaForClient(ctx context.Context, clientKey string, client *Client) 
 					resetTime = p.GXU.WindowRefreshesAt
 				}
 				usageBuckets = append(usageBuckets, quotaBucket{
-					Window:            label,
+					Window:            window,
 					RemainingFraction: clamp01(1.0 - p.PercentageUsed),
 					ResetTime:         resetTime,
 					Description:       fmt.Sprintf("%s — %.1f%% used (%s credits left)", label, p.PercentageUsed*100, p.RemainingCredits),
 				})
 			}
+			groupName := "Gemini Web — Usage Limits"
+			if snap.Tier != "" && snap.Tier != "Unknown" {
+				groupName = fmt.Sprintf("Gemini Web — %s", snap.Tier)
+			}
 			groups = append(groups, quotaGroup{
-				DisplayName: "Gemini Web — Usage Limits",
+				DisplayName: groupName,
 				Buckets:     usageBuckets,
 			})
 		}
 	}
 
-	tierDesc := fmt.Sprintf("Tier: %s", snap.Tier)
-	if snap.Policy != "" {
-		tierDesc += fmt.Sprintf(" (%s)", snap.Policy)
-	}
-	sessionDesc := fmt.Sprintf("%s | Used 1h: %d req, 24h: %d req (~%d tokens)",
-		tierDesc, snap.Requests1h, snap.Requests24h, snap.Tokens24h)
-
-	sessionBucket := quotaBucket{
-		Window:            "Healthy",
-		RemainingFraction: 1.0,
-		Description:       sessionDesc,
-	}
+	var alertBuckets []quotaBucket
 	if snap.RateLimited {
-		sessionBucket.Window = "Rate-Limited"
-		sessionBucket.RemainingFraction = 0.0
-		sessionBucket.ResetTime = snap.RateLimitedUntil
+		alertBuckets = append(alertBuckets, quotaBucket{
+			Window:            "Rate-Limited",
+			RemainingFraction: 0.0,
+			ResetTime:         snap.RateLimitedUntil,
+			Description:       fmt.Sprintf("Rate-Limited | Used 1h: %d req, 24h: %d req (~%d tokens)", snap.Requests1h, snap.Requests24h, snap.Tokens24h),
+		})
 	} else if client != nil && !client.anonymous && !client.IsHealthy() {
-		sessionBucket.Window = "Unhealthy"
-		sessionBucket.RemainingFraction = 0.0
+		alertBuckets = append(alertBuckets, quotaBucket{
+			Window:            "Unhealthy",
+			RemainingFraction: 0.0,
+			Description:       "Session unhealthy — refresh cookies",
+		})
 	}
-
-	var modelIDs []string
-	if anonymous {
-		modelIDs = anonymousModelIDs()
-	} else if client != nil {
-		modelIDs = clientModelIDs(client)
-	}
-
-	modelBuckets := make([]quotaBucket, 0, len(modelIDs))
-	for _, id := range modelIDs {
-		bucket := quotaBucket{
+	for id, resetAt := range snap.DowngradedModels {
+		alertBuckets = append(alertBuckets, quotaBucket{
 			Window:            id,
-			RemainingFraction: 1.0,
-			Description:       fmt.Sprintf("%s — Available", id),
+			RemainingFraction: 0.0,
+			ResetTime:         resetAt,
+			Description:       fmt.Sprintf("%s — Downgraded (quota exhausted)", id),
+		})
+	}
+	if len(alertBuckets) > 0 {
+		displayName := "Gemini Web — Alerts"
+		if len(groups) == 0 {
+			displayName = "Gemini Web — Status"
 		}
-		if snap.RateLimited {
-			bucket.RemainingFraction = 0.0
-			bucket.ResetTime = snap.RateLimitedUntil
-			bucket.Description = fmt.Sprintf("%s — Rate-limited", id)
-		} else if resetAt, ok := snap.DowngradedModels[id]; ok {
-			bucket.RemainingFraction = 0.0
-			bucket.ResetTime = resetAt
-			bucket.Description = fmt.Sprintf("%s — Downgraded (quota exhausted)", id)
-		}
-		modelBuckets = append(modelBuckets, bucket)
+		groups = append(groups, quotaGroup{
+			DisplayName: displayName,
+			Buckets:     alertBuckets,
+		})
 	}
 
-	groups = append(groups, quotaGroup{
-		DisplayName: "Gemini Web — Account Tier & Session",
-		Buckets:     []quotaBucket{sessionBucket},
-	})
-	if len(modelBuckets) > 0 {
+	if len(groups) == 0 {
+		tierDesc := fmt.Sprintf("Tier: %s", snap.Tier)
+		if snap.Policy != "" {
+			tierDesc += fmt.Sprintf(" (%s)", snap.Policy)
+		}
+		statusDesc := fmt.Sprintf("%s | Used 1h: %d req, 24h: %d req (~%d tokens)",
+			tierDesc, snap.Requests1h, snap.Requests24h, snap.Tokens24h)
 		groups = append(groups, quotaGroup{
-			DisplayName: "Gemini Web — Models",
-			Buckets:     modelBuckets,
+			DisplayName: "Gemini Web — Status",
+			Buckets: []quotaBucket{
+				{
+					Window:            "Status",
+					RemainingFraction: 1.0,
+					Description:       statusDesc,
+				},
+			},
 		})
 	}
 
