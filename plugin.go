@@ -29,8 +29,6 @@ const (
 	methodAuthIdentifier        = "auth.identifier"
 	methodAuthParse             = "auth.parse"
 	methodAuthRefresh           = "auth.refresh"
-	methodAuthLoginStart        = "auth.login.start"
-	methodAuthLoginPoll         = "auth.login.poll"
 	methodQuotaIdentifier       = "quota.identifier"
 	methodQuotaDescribe         = "quota.describe"
 	methodQuotaFetch            = "quota.fetch"
@@ -410,20 +408,6 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			}
 		}
 		return okEnvelope(refreshGeminiWebAuth(req))
-
-	case methodAuthLoginStart:
-		resp, pe := startGeminiWebLogin(request)
-		if pe != nil {
-			return nil, pe
-		}
-		return okEnvelope(resp)
-
-	case methodAuthLoginPoll:
-		resp, pe := pollGeminiWebLogin(request)
-		if pe != nil {
-			return nil, pe
-		}
-		return okEnvelope(resp)
 
 	case methodQuotaIdentifier:
 		return okEnvelope(identifierResponse{Identifier: providerID})

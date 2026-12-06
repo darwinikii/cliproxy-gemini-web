@@ -100,7 +100,6 @@
     <label class="privacy"><input id="privacyToggle" type="checkbox"> Hide email addresses</label>
   </div>
 
-  <div id="oauthBanner" class="msg ok hidden" role="status">CPA OAuth Login Session active — paste your gemini.google.com Cookie header below and click Add Account to complete login.</div>
   <div id="message" class="msg hidden" role="status"></div>
 
   <div id="accessNote" class="panel hidden">
@@ -176,7 +175,6 @@
   const LEGACY_ENC_PREFIX = 'enc::v1::';
   const SESSION_KEY_STORE = 'gemini-web-mgmt-key';
   const PRIVACY_STORE = 'gemini-web-accounts-hide-email';
-  const loginState = new URLSearchParams(window.location.search).get('login_state') || '';
   const $ = (id) => document.getElementById(id);
 
   let report = null;
@@ -525,22 +523,15 @@
     showMessage('Validating cookies with Google…');
     render();
     try {
-      const body = {
+      await directRequest('POST', '/v0/management/gemini-web/cookies', {
         account: acc.file,
         cookies,
         auth_user: (authUser || '').trim(),
         anonymous: false,
-      };
-      if (loginState) body.login_state = loginState;
-      await directRequest('POST', '/v0/management/gemini-web/cookies', body);
+      });
       if (disconnected) return;
       editingFile = null;
-      if (loginState) {
-        $('oauthBanner').classList.add('hidden');
-        showMessage('OAuth login completed! You can close this tab and return to CLIProxyAPI.', 'ok');
-      } else {
-        showMessage('Cookies updated and validated successfully.', 'ok');
-      }
+      showMessage('Cookies updated and validated successfully.', 'ok');
       mutating = false;
       await load();
       return;
@@ -607,7 +598,7 @@
     $('addCookiesWrap').classList.toggle('hidden', isAnon);
   }
 
-  function openAddPanel(focusCookies = false) {
+  function openAddPanel() {
     showMessage('');
     $('addEmail').value = '';
     $('addAuthUser').value = '';
@@ -616,8 +607,7 @@
     $('addStatus').textContent = '';
     syncAddMode();
     $('addPanel').classList.remove('hidden');
-    if (focusCookies) $('addCookies').focus();
-    else $('addEmail').focus();
+    $('addEmail').focus();
   }
 
   function closeAddPanel() {
@@ -643,23 +633,16 @@
     $('addStatus').textContent = anonymous ? 'Saving anonymous account…' : 'Validating cookies with Google…';
     render();
     try {
-      const payload = {
+      const res = await directRequest('POST', '/v0/management/gemini-web/cookies', {
         account: email,
         email,
         auth_user: authUser,
         anonymous,
         cookies: anonymous ? '' : cookies,
-      };
-      if (loginState) payload.login_state = loginState;
-      const res = await directRequest('POST', '/v0/management/gemini-web/cookies', payload);
+      });
       if (disconnected) return;
       closeAddPanel();
-      if (loginState) {
-        $('oauthBanner').classList.add('hidden');
-        showMessage('OAuth login completed! You can close this tab and return to CLIProxyAPI.', 'ok');
-      } else {
-        showMessage(res?.message || 'Account added successfully.', 'ok');
-      }
+      showMessage(res?.message || 'Account added successfully.', 'ok');
       mutating = false;
       await load();
       return;
@@ -681,9 +664,7 @@
     $('keyInput').value = '';
     disconnected = false;
     showMessage('');
-    void load().then(() => {
-      if (loginState && !disconnected) openAddPanel(true);
-    });
+    void load();
   });
 
   $('privacyToggle').addEventListener('change', () => {
@@ -693,23 +674,15 @@
     render();
   });
 
-  $('addBtn').addEventListener('click', () => openAddPanel(false));
+  $('addBtn').addEventListener('click', openAddPanel);
   $('addCancelBtn').addEventListener('click', closeAddPanel);
   $('addMode').addEventListener('change', syncAddMode);
   $('addForm').addEventListener('submit', submitAddForm);
   $('refreshBtn').addEventListener('click', () => { showMessage(''); void load(); });
   $('removeDialog').addEventListener('close', () => { void confirmRemoval(); });
 
-  if (loginState) {
-    $('oauthBanner').classList.remove('hidden');
-  }
-  if (panelKey()) {
-    void load().then(() => {
-      if (loginState && !disconnected) openAddPanel(true);
-    });
-  } else {
-    disconnect(false);
-  }
+  if (panelKey()) void load();
+  else disconnect(false);
 })();
 </script>
 </body>
