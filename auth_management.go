@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -60,6 +61,179 @@ type authRefreshRequest struct {
 type authRefreshResponse struct {
 	Auth             authData  `json:"Auth"`
 	NextRefreshAfter time.Time `json:"NextRefreshAfter"`
+}
+
+type authLoginStartRequest struct {
+	Provider string `json:"provider,omitempty"`
+	ProxyURL string `json:"proxy_url,omitempty"`
+	BaseURL  string `json:"base_url,omitempty"`
+	Origin   string `json:"origin,omitempty"`
+}
+
+type authLoginStartResponse struct {
+	Provider  string         `json:"provider"`
+	URL       string         `json:"url"`
+	State     string         `json:"state"`
+	ExpiresAt time.Time      `json:"expires_at,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+}
+
+type authLoginPollRequest struct {
+	State    string `json:"state"`
+	Provider string `json:"provider,omitempty"`
+}
+
+type authLoginPollResponse struct {
+	Status  string     `json:"status"`
+	Message string     `json:"message,omitempty"`
+	Auth    *authData  `json:"auth,omitempty"`
+	Auths   []authData `json:"auths,omitempty"`
+}
+
+type pendingLoginSession struct {
+	State     string
+	Status    string
+	Message   string
+	Auth      *authData
+	ExpiresAt time.Time
+}
+
+const pendingLoginTTL = 15 * time.Minute
+
+var (
+	pendingLoginMu       sync.Mutex
+	pendingLoginSessions = make(map[string]*pendingLoginSession)
+)
+
+func prunePendingLoginSessionsLocked(now time.Time) {
+	for k, sess := range pendingLoginSessions {
+		if now.After(sess.ExpiresAt) {
+			delete(pendingLoginSessions, k)
+		}
+	}
+}
+
+func startGeminiWebLogin(raw []byte) (authLoginStartResponse, *pluginError) {
+	var req authLoginStartRequest
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return authLoginStartResponse{}, &pluginError{
+				Code:       "invalid_request",
+				Message:    "could not decode auth.login.start request: " + err.Error(),
+				HTTPStatus: http.StatusBadRequest,
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	state := "gw_" + generateShortID() + generateShortID()
+	expiresAt := now.Add(pendingLoginTTL)
+
+	loginURL := "/v0/resource/plugins/" + pluginID + accountsResourcePath + "?login_state=" + url.QueryEscape(state)
+	base := strings.TrimSpace(req.Origin)
+	if base == "" {
+		base = strings.TrimSpace(req.BaseURL)
+	}
+	if strings.HasPrefix(base, "http://") || strings.HasPrefix(base, "https://") {
+		loginURL = strings.TrimRight(base, "/") + loginURL
+	}
+
+	pendingLoginMu.Lock()
+	prunePendingLoginSessionsLocked(now)
+	pendingLoginSessions[state] = &pendingLoginSession{
+		State:     state,
+		Status:    "pending",
+		ExpiresAt: expiresAt,
+	}
+	pendingLoginMu.Unlock()
+
+	return authLoginStartResponse{
+		Provider:  providerID,
+		URL:       loginURL,
+		State:     state,
+		ExpiresAt: expiresAt,
+	}, nil
+}
+
+func pollGeminiWebLogin(raw []byte) (authLoginPollResponse, *pluginError) {
+	var req authLoginPollRequest
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return authLoginPollResponse{}, &pluginError{
+				Code:       "invalid_request",
+				Message:    "could not decode auth.login.poll request: " + err.Error(),
+				HTTPStatus: http.StatusBadRequest,
+			}
+		}
+	}
+
+	state := strings.TrimSpace(req.State)
+	now := time.Now().UTC()
+
+	pendingLoginMu.Lock()
+	prunePendingLoginSessionsLocked(now)
+	sess, ok := pendingLoginSessions[state]
+	if !ok || sess == nil || now.After(sess.ExpiresAt) {
+		pendingLoginMu.Unlock()
+		return authLoginPollResponse{
+			Status:  "error",
+			Message: "Login session not found or expired.",
+		}, nil
+	}
+	status := sess.Status
+	msg := sess.Message
+	auth := sess.Auth
+	pendingLoginMu.Unlock()
+
+	switch status {
+	case "pending":
+		return authLoginPollResponse{
+			Status:  "pending",
+			Message: "Waiting for Gemini Web cookies...",
+		}, nil
+	case "ok":
+		return authLoginPollResponse{
+			Status:  "ok",
+			Message: msg,
+			Auth:    auth,
+		}, nil
+	default:
+		return authLoginPollResponse{
+			Status:  "error",
+			Message: msg,
+		}, nil
+	}
+}
+
+func completeLoginSession(state, message string, auth *authData) {
+	state = strings.TrimSpace(state)
+	if state == "" {
+		return
+	}
+	now := time.Now().UTC()
+	pendingLoginMu.Lock()
+	prunePendingLoginSessionsLocked(now)
+	if sess, ok := pendingLoginSessions[state]; ok && sess != nil && !now.After(sess.ExpiresAt) {
+		sess.Status = "ok"
+		sess.Message = message
+		sess.Auth = auth
+	}
+	pendingLoginMu.Unlock()
+}
+
+func buildAuthDataFromMeta(accountFile string, meta map[string]any) *authData {
+	raw, _ := json.Marshal(meta)
+	parsed := parseGeminiWebAuth(authParseRequest{
+		Provider: providerID,
+		FileName: accountFile,
+		RawJSON:  raw,
+		Host:     hostConfigSummary{AuthDir: currentAuthDir()},
+	})
+	auth := parsed.Auth
+	if auth.ID == "" {
+		auth.ID = accountFile
+	}
+	return &auth
 }
 
 type managementRequest struct {
@@ -645,11 +819,12 @@ func handleAccounts(req managementRequest) managementResponse {
 
 func handleUpdateCookies(req managementRequest) managementResponse {
 	var payload struct {
-		Cookies   string `json:"cookies"`
-		Account   string `json:"account"`
-		Email     string `json:"email"`
-		AuthUser  string `json:"auth_user"`
-		Anonymous bool   `json:"anonymous"`
+		Cookies    string `json:"cookies"`
+		Account    string `json:"account"`
+		Email      string `json:"email"`
+		AuthUser   string `json:"auth_user"`
+		Anonymous  bool   `json:"anonymous"`
+		LoginState string `json:"login_state,omitempty"`
 	}
 	if err := json.Unmarshal(req.Body, &payload); err != nil {
 		return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
@@ -717,6 +892,16 @@ func handleUpdateCookies(req managementRequest) managementResponse {
 			return jsonManagementResponse(http.StatusInternalServerError, map[string]string{"error": "failed to write auth file: " + err.Error()})
 		}
 		invalidateModelsCacheOnly()
+		if strings.TrimSpace(payload.LoginState) != "" {
+			who := strings.TrimSpace(email)
+			if who == "" {
+				who, _ = existingMeta["label"].(string)
+			}
+			if who == "" {
+				who = accountFile
+			}
+			completeLoginSession(payload.LoginState, "Authenticated as "+who, buildAuthDataFromMeta(accountFile, existingMeta))
+		}
 		models := anonymousModelIDs()
 		return jsonManagementResponse(http.StatusOK, map[string]any{
 			"success":     true,
@@ -774,6 +959,16 @@ func handleUpdateCookies(req managementRequest) managementResponse {
 	}
 
 	invalidateModelsCacheOnly()
+	if strings.TrimSpace(payload.LoginState) != "" {
+		who := strings.TrimSpace(email)
+		if who == "" {
+			who, _ = existingMeta["label"].(string)
+		}
+		if who == "" {
+			who = accountFile
+		}
+		completeLoginSession(payload.LoginState, "Authenticated as "+who, buildAuthDataFromMeta(accountFile, existingMeta))
+	}
 	modelIDs := clientModelIDs(tempClient)
 	return jsonManagementResponse(http.StatusOK, map[string]any{
 		"success":            true,

@@ -588,3 +588,97 @@ func TestHandleMethodQuota(t *testing.T) {
 		t.Errorf("unexpected quota.reset response: %+v", resetResp)
 	}
 }
+
+func TestHandleMethodAuthLoginStartAndPoll(t *testing.T) {
+	// 1. Start login with explicit origin
+	startReq, _ := json.Marshal(authLoginStartRequest{
+		Provider: providerID,
+		Origin:   "https://cpa.example.com/",
+	})
+	raw, err := handleMethod(methodAuthLoginStart, startReq)
+	if err != nil {
+		t.Fatalf("auth.login.start error: %v", err)
+	}
+	var env envelope
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+		t.Fatalf("auth.login.start envelope error: %v %+v", err, env.Error)
+	}
+	var startResp authLoginStartResponse
+	if err := json.Unmarshal(env.Result, &startResp); err != nil {
+		t.Fatalf("unmarshal auth.login.start: %v", err)
+	}
+	if startResp.Provider != providerID {
+		t.Errorf("provider = %q, want %q", startResp.Provider, providerID)
+	}
+	if !strings.HasPrefix(startResp.State, "gw_") {
+		t.Errorf("state = %q, want gw_ prefix", startResp.State)
+	}
+	wantPrefix := "https://cpa.example.com/v0/resource/plugins/" + pluginID + accountsResourcePath + "?login_state="
+	if !strings.HasPrefix(startResp.URL, wantPrefix) {
+		t.Errorf("url = %q, want prefix %q", startResp.URL, wantPrefix)
+	}
+	if startResp.ExpiresAt.IsZero() {
+		t.Error("expected non-zero ExpiresAt")
+	}
+
+	// 2. Poll while pending
+	pollReq, _ := json.Marshal(authLoginPollRequest{State: startResp.State, Provider: providerID})
+	raw, err = handleMethod(methodAuthLoginPoll, pollReq)
+	if err != nil {
+		t.Fatalf("auth.login.poll (pending) error: %v", err)
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+		t.Fatalf("auth.login.poll (pending) envelope error: %v", err)
+	}
+	var pollPending authLoginPollResponse
+	if err := json.Unmarshal(env.Result, &pollPending); err != nil {
+		t.Fatalf("unmarshal auth.login.poll (pending): %v", err)
+	}
+	if pollPending.Status != "pending" {
+		t.Errorf("status = %q, want pending", pollPending.Status)
+	}
+
+	// 3. Complete login session
+	auth := buildAuthDataFromMeta("gemini-web-user.json", map[string]any{
+		"type":  providerID,
+		"email": "user@example.com",
+		"label": "user@example.com",
+	})
+	completeLoginSession(startResp.State, "Authenticated as user@example.com", auth)
+
+	// 4. Poll after completion
+	raw, err = handleMethod(methodAuthLoginPoll, pollReq)
+	if err != nil {
+		t.Fatalf("auth.login.poll (ok) error: %v", err)
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+		t.Fatalf("auth.login.poll (ok) envelope error: %v", err)
+	}
+	var pollOK authLoginPollResponse
+	if err := json.Unmarshal(env.Result, &pollOK); err != nil {
+		t.Fatalf("unmarshal auth.login.poll (ok): %v", err)
+	}
+	if pollOK.Status != "ok" {
+		t.Errorf("status = %q, want ok", pollOK.Status)
+	}
+	if pollOK.Auth == nil || pollOK.Auth.Provider != providerID || pollOK.Auth.Label != "user@example.com" {
+		t.Errorf("unexpected auth in poll response: %+v", pollOK.Auth)
+	}
+
+	// 5. Unknown state returns error status
+	badPollReq, _ := json.Marshal(authLoginPollRequest{State: "gw_unknown"})
+	raw, err = handleMethod(methodAuthLoginPoll, badPollReq)
+	if err != nil {
+		t.Fatalf("auth.login.poll (unknown) error: %v", err)
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+		t.Fatalf("auth.login.poll (unknown) envelope error: %v", err)
+	}
+	var pollErr authLoginPollResponse
+	if err := json.Unmarshal(env.Result, &pollErr); err != nil {
+		t.Fatalf("unmarshal auth.login.poll (unknown): %v", err)
+	}
+	if pollErr.Status != "error" {
+		t.Errorf("unknown state status = %q, want error", pollErr.Status)
+	}
+}
