@@ -556,7 +556,24 @@ func handleAccounts(req managementRequest) managementResponse {
 	}
 
 	cfg := currentConfig()
-	accounts := []map[string]any{}
+	type accountRecord struct {
+		file        string
+		email       string
+		label       string
+		disabled    bool
+		anonymous   bool
+		authUser    string
+		updatedAt   string
+		hasCookies  bool
+		fingerprint string
+		meta        map[string]any
+		client      *Client
+		errMsg      string
+	}
+
+	var records []*accountRecord
+	var toInit []*accountRecord
+
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
 			continue
@@ -590,41 +607,85 @@ func handleAccounts(req managementRequest) managementResponse {
 		hasCookies := psid != "" || cookies != ""
 		fingerprint := computeAccountFingerprint(meta)
 
-		healthy := false
-		models := []string{}
-		errMsg := ""
-		var client *Client
-		if anonymous {
-			healthy = !disabled
-			models = anonymousModelIDs()
-		} else {
-			client = getExistingClient(cfg, meta)
-			if client != nil {
-				healthy = client.IsHealthy()
-				models = clientModelIDs(client)
+		rec := &accountRecord{
+			file:        entry.Name(),
+			email:       email,
+			label:       label,
+			disabled:    disabled,
+			anonymous:   anonymous,
+			authUser:    authUser,
+			updatedAt:   updatedAt,
+			hasCookies:  hasCookies,
+			fingerprint: fingerprint,
+			meta:        meta,
+		}
+		if !anonymous {
+			rec.client = getExistingClient(cfg, meta)
+			if !disabled && hasCookies {
+				if rec.client == nil || !rec.client.IsHealthy() {
+					toInit = append(toInit, rec)
+				}
 			} else if !disabled && !hasCookies {
-				errMsg = "No cookies configured"
+				rec.errMsg = "No cookies configured"
 			}
 		}
+		records = append(records, rec)
+	}
 
-		accountCfg, _ := withAccount(cfg, meta)
-		clientKey := getClientKey(accountCfg, meta)
-		qSnap := getQuotaSnapshot(clientKey, client, anonymous)
+	if len(toInit) > 0 {
+		var wg sync.WaitGroup
+		for _, rec := range toInit {
+			wg.Add(1)
+			go func(r *accountRecord) {
+				defer wg.Done()
+				c, err := getOrCreateClient(cfg, r.meta)
+				if err != nil {
+					r.errMsg = err.Error()
+					return
+				}
+				r.client = c
+				if c != nil && !c.IsHealthy() {
+					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					defer cancel()
+					if initErr := c.Init(ctx); initErr != nil {
+						r.errMsg = initErr.Error()
+					}
+				}
+			}(rec)
+		}
+		wg.Wait()
+	}
+
+	accounts := make([]map[string]any, 0, len(records))
+	for _, rec := range records {
+		healthy := false
+		models := []string{}
+		if rec.anonymous {
+			healthy = !rec.disabled
+			models = anonymousModelIDs()
+		} else if rec.client != nil {
+			healthy = rec.client.IsHealthy()
+			models = clientModelIDs(rec.client)
+		}
+
+		accountCfg, _ := withAccount(cfg, rec.meta)
+		clientKey := getClientKey(accountCfg, rec.meta)
+		qSnap := getQuotaSnapshot(clientKey, rec.client, rec.anonymous)
 
 		accounts = append(accounts, map[string]any{
-			"file":               entry.Name(),
-			"email":              email,
-			"label":              label,
-			"auth_user":          authUser,
-			"disabled":           disabled,
-			"anonymous":          anonymous,
-			"has_cookies":        hasCookies,
-			"cookie_fingerprint": fingerprint,
+			"file":               rec.file,
+			"email":              rec.email,
+			"label":              rec.label,
+			"auth_user":          rec.authUser,
+			"disabled":           rec.disabled,
+			"anonymous":          rec.anonymous,
+			"has_cookies":        rec.hasCookies,
+			"cookie_fingerprint": rec.fingerprint,
 			"healthy":            healthy,
 			"models":             models,
 			"model_count":        len(models),
-			"updated_at":         updatedAt,
-			"error":              errMsg,
+			"updated_at":         rec.updatedAt,
+			"error":              rec.errMsg,
 			"tier":               qSnap.Tier,
 			"policy":             qSnap.Policy,
 			"requests_1h":        qSnap.Requests1h,

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -586,5 +588,57 @@ func TestHandleMethodQuota(t *testing.T) {
 	var resetResp quotaResetResponse
 	if err := json.Unmarshal(env.Result, &resetResp); err != nil || !resetResp.Success {
 		t.Errorf("unexpected quota.reset response: %+v", resetResp)
+	}
+}
+
+func TestHandleAccountsAnonymousAndNoCookies(t *testing.T) {
+	dir := t.TempDir()
+	prevDir := currentAuthDir()
+	setAuthDir(dir)
+	t.Cleanup(func() { setAuthDir(prevDir) })
+
+	anonJSON, _ := json.Marshal(map[string]any{
+		"type":      providerID,
+		"label":     "Anon Account",
+		"anonymous": true,
+		"disabled":  false,
+	})
+	noCookieJSON, _ := json.Marshal(map[string]any{
+		"type":      providerID,
+		"email":     "empty@example.com",
+		"anonymous": false,
+		"disabled":  false,
+	})
+	if err := os.WriteFile(filepath.Join(dir, "gemini-web-anon.json"), anonJSON, 0o600); err != nil {
+		t.Fatalf("write anon file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gemini-web-empty.json"), noCookieJSON, 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+
+	resp := handleAccounts(managementRequest{Method: http.MethodGet, Path: managementAccountsPath})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var body struct {
+		Accounts []map[string]any `json:"accounts"`
+	}
+	if err := json.Unmarshal(resp.Body, &body); err != nil {
+		t.Fatalf("unmarshal accounts: %v", err)
+	}
+	if len(body.Accounts) != 2 {
+		t.Fatalf("len(accounts) = %d, want 2", len(body.Accounts))
+	}
+	byFile := make(map[string]map[string]any, 2)
+	for _, a := range body.Accounts {
+		if f, _ := a["file"].(string); f != "" {
+			byFile[f] = a
+		}
+	}
+	if anon := byFile["gemini-web-anon.json"]; anon == nil || anon["healthy"] != true {
+		t.Errorf("expected anonymous account to be healthy, got %+v", anon)
+	}
+	if empty := byFile["gemini-web-empty.json"]; empty == nil || empty["error"] != "No cookies configured" {
+		t.Errorf("expected no-cookie account error, got %+v", empty)
 	}
 }
