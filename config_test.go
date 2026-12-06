@@ -255,8 +255,8 @@ func TestCapabilities(t *testing.T) {
 	if !caps.ModelProvider {
 		t.Error("ModelProvider should be true")
 	}
-	if caps.ModelRouter {
-		t.Error("ModelRouter should be false")
+	if !caps.ModelRouter {
+		t.Error("ModelRouter should be true")
 	}
 	if !caps.Executor {
 		t.Error("Executor should be true")

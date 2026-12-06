@@ -28,6 +28,7 @@ type pluginConfig struct {
 	AuthUser               string
 	AllowAnonymous         bool
 	TemporaryChats         bool
+	SaveHistory            bool
 	RefreshIntervalMinutes int
 	MaxRetries             int
 	FirstResponseTimeout   string
@@ -55,6 +56,7 @@ func defaultConfig() pluginConfig {
 		ReasoningEffort:        "",
 		AllowAnonymous:         false,
 		TemporaryChats:         false,
+		SaveHistory:            true,
 		ErrorReplies:           nil,
 	}
 }
@@ -124,6 +126,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: temporary_chats must be true or false", lineNo+1)
 			}
 			cfg.TemporaryChats = parsed
+		case "save_history":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: save_history must be true or false", lineNo+1)
+			}
+			cfg.SaveHistory = parsed
 		case "refresh_interval_minutes":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || parsed < 10 {
@@ -368,12 +376,10 @@ func cookieFingerprint(cookieHeader string) string {
 }
 
 func makeHTTPClient(cfg pluginConfig, jar http.CookieJar) *http.Client {
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-	}
+	var proxyURL *url.URL
 	if cfg.Proxy != "" {
-		if proxyURL, err := url.Parse(cfg.Proxy); err == nil {
-			transport.Proxy = http.ProxyURL(proxyURL)
+		if parsed, err := url.Parse(cfg.Proxy); err == nil {
+			proxyURL = parsed
 		}
 	}
 	timeout, _ := time.ParseDuration(cfg.RequestTimeout)
@@ -381,7 +387,7 @@ func makeHTTPClient(cfg pluginConfig, jar http.CookieJar) *http.Client {
 		timeout = 5 * time.Minute
 	}
 	return &http.Client{
-		Transport: transport,
+		Transport: newChromeRoundTripper(proxyURL),
 		Jar:       jar,
 		Timeout:   timeout,
 	}

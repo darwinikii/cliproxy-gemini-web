@@ -708,7 +708,88 @@ func (c *Client) GetAccountTier() (string, string) {
 	return c.tierName, c.policy
 }
 
-const usageInfoCacheTTL = 30 * time.Second
+const (
+	usageInfoCacheTTL = 30 * time.Second
+	geminiUsageRPC    = "jSf9Qc"
+)
+
+func (c *Client) fetchUsageViaRPC(ctx context.Context) (*GeminiUsageInfo, error) {
+	c.mu.RLock()
+	at := c.at
+	buildLabel := c.buildLabel
+	sessionID := c.sessionID
+	cookieHeader := c.cookieHeader
+	if cookieHeader == "" {
+		cookieHeader = c.configuredCookieHeader
+	}
+	authUser := c.authUser
+	baseBatchExecURL := c.baseBatchExecURL
+	c.mu.RUnlock()
+
+	if at == "" || buildLabel == "" || strings.TrimSpace(cookieHeader) == "" {
+		return nil, nil
+	}
+	if baseBatchExecURL == "" {
+		baseBatchExecURL = EndpointBatchExec
+	}
+
+	query := url.Values{
+		"rpcids":      {geminiUsageRPC},
+		"source-path": {"/usage"},
+		"bl":          {buildLabel},
+		"hl":          {"en"},
+	}
+	if sessionID != "" {
+		query.Set("f.sid", sessionID)
+	}
+	form := url.Values{
+		"f.req": {`[[["jSf9Qc","[]",null,"generic"]]]`},
+		"at":    {at},
+	}
+
+	endpoint := geminiAccountURL(baseBatchExecURL, authUser) + "?" + query.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Cookie", cookieHeader)
+	req.Header.Set("Origin", "https://gemini.google.com")
+	req.Header.Set("Referer", "https://gemini.google.com/usage")
+	req.Header.Set("X-Same-Domain", "1")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+	plainClient := &http.Client{
+		Transport: c.httpClient.Transport,
+		Timeout:   10 * time.Second,
+	}
+	resp, err := plainClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("usage RPC returned status %d", resp.StatusCode)
+	}
+
+	var reader io.ReadCloser = resp.Body
+	if strings.Contains(resp.Header.Get("Content-Encoding"), "gzip") {
+		if gz, errGz := gzip.NewReader(resp.Body); errGz == nil {
+			reader = gz
+			defer gz.Close()
+		}
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(reader, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	info, ok := parseGeminiUsageRPC(bodyBytes)
+	if !ok || info == nil {
+		return nil, nil
+	}
+	return info, nil
+}
 
 func (c *Client) FetchUsageInfo(ctx context.Context) (*GeminiUsageInfo, error) {
 	if c == nil || c.anonymous {
@@ -732,6 +813,16 @@ func (c *Client) FetchUsageInfo(ctx context.Context) (*GeminiUsageInfo, error) {
 		return nil, nil
 	}
 
+	// 1. Try fast jSf9Qc batchexecute RPC (~2 KB) first
+	if info, err := c.fetchUsageViaRPC(ctx); err == nil && info != nil && len(info.Pools) > 0 {
+		c.mu.Lock()
+		c.lastUsageInfo = info
+		c.lastUsageAt = time.Now()
+		c.mu.Unlock()
+		return info, nil
+	}
+
+	// 2. Fallback to /usage?hl=en HTML parser
 	usageURL := "https://gemini.google.com/usage?hl=en"
 	if authUser != "" {
 		usageURL = fmt.Sprintf("https://gemini.google.com/u/%s/usage?hl=en", url.PathEscape(authUser))

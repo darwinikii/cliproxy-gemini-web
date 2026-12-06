@@ -35,6 +35,9 @@ const (
 	methodQuotaReset            = "quota.reset"
 	methodHostStreamEmit        = "host.stream.emit"
 	methodHostStreamClose       = "host.stream.close"
+	methodRequestComplete       = "request.complete"
+	methodCLIRegister           = "cli.register"
+	methodCLIExecute            = "cli.execute"
 	methodPluginQuiesce         = "plugin.quiesce"
 	methodPluginShutdown        = "plugin.shutdown"
 )
@@ -191,6 +194,8 @@ type registrationCapability struct {
 	ManagementAPI             bool     `json:"management_api"`
 	QuotaProvider             bool     `json:"quota_provider"`
 	AuthProvider              bool     `json:"auth_provider"`
+	RequestLifecyclePlugin    bool     `json:"request_lifecycle_plugin"`
+	CommandLinePlugin         bool     `json:"command_line_plugin"`
 }
 
 type identifierResponse struct {
@@ -223,10 +228,93 @@ type modelRouteRequest struct {
 }
 
 type modelRouteResponse struct {
-	Handled    bool   `json:"Handled"`
-	TargetKind string `json:"TargetKind,omitempty"`
-	Target     string `json:"Target,omitempty"`
-	Reason     string `json:"Reason"`
+	Handled     bool   `json:"handled"`
+	TargetKind  string `json:"target_kind,omitempty"`
+	Target      string `json:"target,omitempty"`
+	TargetModel string `json:"target_model,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+type cliFlagSpec struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type cliRegisterResponse struct {
+	Flags []cliFlagSpec `json:"flags,omitempty"`
+}
+
+type cliExecuteRequest struct {
+	Flag string   `json:"flag,omitempty"`
+	Args []string `json:"args,omitempty"`
+}
+
+type cliExecuteResponse struct {
+	ExitCode int    `json:"exit_code"`
+	Output   string `json:"output,omitempty"`
+}
+
+func handleModelRoute(req modelRouteRequest) modelRouteResponse {
+	raw := strings.TrimSpace(req.RequestedModel)
+	if raw == "" {
+		return modelRouteResponse{Handled: false}
+	}
+	lower := strings.ToLower(raw)
+	hadPrefix := false
+	clean := lower
+	for _, prefix := range []string{"gemini-web/", "google/", "models/"} {
+		if strings.HasPrefix(clean, prefix) {
+			clean = strings.TrimPrefix(clean, prefix)
+			hadPrefix = true
+			break
+		}
+	}
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return modelRouteResponse{Handled: false}
+	}
+
+	known := false
+	if _, ok := anonymousModels[clean]; ok {
+		known = true
+	} else if _, ok := anonymousModelAliases[clean]; ok {
+		known = true
+	} else {
+		for _, client := range getAllClients() {
+			for _, m := range client.ListModels() {
+				if strings.EqualFold(m.ID, clean) || strings.EqualFold(m.ModelID, clean) {
+					known = true
+					break
+				}
+				for _, alias := range m.Aliases {
+					if strings.EqualFold(alias, clean) {
+						known = true
+						break
+					}
+				}
+				if known {
+					break
+				}
+			}
+			if known {
+				break
+			}
+		}
+	}
+	if !known && hadPrefix && strings.HasPrefix(lower, "gemini-web/") {
+		known = true
+	}
+	if !known {
+		return modelRouteResponse{Handled: false}
+	}
+
+	return modelRouteResponse{
+		Handled:     true,
+		TargetKind:  "provider",
+		Target:      providerID,
+		TargetModel: clean,
+		Reason:      "routed to cliproxy-gemini-web",
+	}
 }
 
 type rpcExecutorRequest struct {
@@ -324,7 +412,13 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(modelResponse{Provider: providerID, Models: cloneModels(models)})
 
 	case methodModelRoute:
-		return okEnvelope(modelRouteResponse{})
+		var req modelRouteRequest
+		if len(request) > 0 {
+			if err := json.Unmarshal(request, &req); err != nil {
+				return nil, pError("invalid_request", "could not decode model route request: "+err.Error(), 400)
+			}
+		}
+		return okEnvelope(handleModelRoute(req))
 
 	case methodExecutorIdentifier:
 		return okEnvelope(identifierResponse{Identifier: providerID})
@@ -459,6 +553,30 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			Message: "Cleared local Gemini Web quota cooldowns",
 		})
 
+	case methodRequestComplete:
+		return okEnvelope(struct{}{})
+
+	case methodCLIRegister, "command_line.register":
+		return okEnvelope(cliRegisterResponse{
+			Flags: []cliFlagSpec{
+				{
+					Name:        "--gemini-web-status",
+					Description: "Print a JSON status summary of configured Gemini Web accounts",
+				},
+			},
+		})
+
+	case methodCLIExecute, "command_line.execute":
+		var req cliExecuteRequest
+		if len(request) > 0 {
+			_ = json.Unmarshal(request, &req)
+		}
+		statusResp := handleStatus(managementRequest{Method: http.MethodGet, Path: managementStatusPath})
+		return okEnvelope(cliExecuteResponse{
+			ExitCode: 0,
+			Output:   string(statusResp.Body),
+		})
+
 	case methodPluginQuiesce:
 		drainClients(10 * time.Minute)
 		return okEnvelope(struct{}{})
@@ -588,13 +706,11 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, err
 	}
 
-	// Decode and validate the chat request first
-	var chatReq chatCompletionRequest
-	if err := json.Unmarshal(req.Payload, &chatReq); err != nil {
-		return executorResponse{}, pError(errorCodeRequestScoped, "invalid chat-completions JSON: "+err.Error(), http.StatusBadRequest)
-	}
-	if len(chatReq.Messages) == 0 {
-		return executorResponse{}, pError(errorCodeRequestScoped, "messages must contain at least one message", http.StatusBadRequest)
+	// Decode and validate request using detected protocol
+	protocol := normalizeProtocol(req.Format, req.SourceFormat)
+	chatReq, err := decodeExecutorRequest(protocol, req.Payload, req.Model, cfg.DefaultModel)
+	if err != nil {
+		return executorResponse{}, err
 	}
 
 	ctx := context.Background()
@@ -667,7 +783,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 			ModelNumber: modeID,
 		}
 		thinkingLevel = thinkMode
-		temporary = cfg.TemporaryChats
+		temporary = cfg.TemporaryChats || !cfg.SaveHistory
 	} else {
 		resolvedModel, err := resolveGeminiModel(cfgModel, client.ListModels())
 		if err != nil {
@@ -688,7 +804,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		if thinkingLevel == 0 {
 			thinkingLevel = 4
 		}
-		temporary = cfg.TemporaryChats
+		temporary = cfg.TemporaryChats || !cfg.SaveHistory
 	}
 
 	maxRetries := cfg.MaxRetries
@@ -745,10 +861,11 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	// Parse tool calls from response if tools were provided
 	var toolCalls []openAIToolCall
 	if len(chatReq.Tools) > 0 {
-		toolCalls, finalText, _ = parseToolCallsFromResponse(finalText)
+		toolCalls, finalText, _ = parseToolCallsWithSchema(finalText, chatReq.Tools)
 	}
 	if len(toolCalls) == 0 {
 		finalText = cleanJSONResponse(finalText, chatReq.ResponseFormat)
+		finalText = applyStopSequences(finalText, chatReq.Stop)
 	}
 
 	if strings.TrimSpace(finalText) == "" && len(toolCalls) == 0 && strings.TrimSpace(finalReasoning) == "" {
@@ -770,7 +887,17 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		storeAutoSession(clientKey, sessionModelKey, chatReq.Messages, finalText, toolCalls, finalCid, finalRid, finalRcid)
 	}
 
-	payload, err := buildOpenAIResponse(model.ID, finalText, finalReasoning, conversationID, toolCalls, finalUsage, "stop")
+	var payload []byte
+	switch protocol {
+	case protocolAnthropic:
+		payload, err = buildAnthropicResponse(model.ID, finalText, finalReasoning, toolCalls, finalUsage)
+	case protocolResponses:
+		payload, err = buildResponsesResponse(model.ID, finalText, finalReasoning, toolCalls, finalUsage)
+	case protocolGemini:
+		payload, err = buildGeminiNativeResponse(finalText, finalReasoning, toolCalls, finalUsage)
+	default:
+		payload, err = buildOpenAIResponse(model.ID, finalText, finalReasoning, conversationID, toolCalls, finalUsage, "stop")
+	}
 	if err != nil {
 		return executorResponse{}, err
 	}
@@ -785,31 +912,14 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	authMetadata := req.AuthMetadata
 	streamID := req.StreamID
 
-	var chatReq chatCompletionRequest
-	if err := json.Unmarshal(req.Payload, &chatReq); err != nil {
+	protocol := normalizeProtocol(req.Format, req.SourceFormat)
+	chatReq, err := decodeExecutorRequest(protocol, req.Payload, req.Model, cfg.DefaultModel)
+	if err != nil {
+		pe := asPluginError(err)
 		closeReq := streamCloseRequest{
-			StreamID: streamID,
-			Error:    "invalid chat-completions JSON: " + err.Error(),
-			ErrorDetail: &envelopeError{
-				Code:       errorCodeRequestScoped,
-				Message:    err.Error(),
-				HTTPStatus: http.StatusBadRequest,
-			},
-		}
-		_, _ = callHost(methodHostStreamClose, closeReq)
-		return
-	}
-
-	// Validate messages
-	if len(chatReq.Messages) == 0 {
-		closeReq := streamCloseRequest{
-			StreamID: streamID,
-			Error:    "messages must contain at least one message",
-			ErrorDetail: &envelopeError{
-				Code:       errorCodeRequestScoped,
-				Message:    "messages must contain at least one message",
-				HTTPStatus: http.StatusBadRequest,
-			},
+			StreamID:    streamID,
+			Error:       pe.Message,
+			ErrorDetail: pe.envelopeError(),
 		}
 		_, _ = callHost(methodHostStreamClose, closeReq)
 		return
@@ -947,7 +1057,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			ModelNumber: modeID,
 		}
 		thinkingLevel = thinkMode
-		temporary = cfg.TemporaryChats
+		temporary = cfg.TemporaryChats || !cfg.SaveHistory
 	} else {
 		resolvedModel, err := resolveGeminiModel(cfgModel, client.ListModels())
 		if err != nil {
@@ -1000,7 +1110,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		if thinkingLevel == 0 {
 			thinkingLevel = 4
 		}
-		temporary = cfg.TemporaryChats
+		temporary = cfg.TemporaryChats || !cfg.SaveHistory
 	}
 
 	maxRetries := cfg.MaxRetries
@@ -1009,6 +1119,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	}
 
 	hasTools := len(chatReq.Tools) > 0
+	bufferForProtocol := hasTools || protocol != protocolChatCompletions
 
 	// Single stream ID and created timestamp for the entire stream
 	streamIDForChunks := fmt.Sprintf("chatcmpl-%s", generateShortID())
@@ -1050,10 +1161,10 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		var streamErr error
 
 		streamText, streamReasoning, _, finalUsage, finalCid, finalRid, finalRcid, streamErr = executeGeminiStream(ctx, client, prompt, model, thinkingLevel, metadata, uploadedFiles, temporary, extra, func(contentDelta, reasoningDelta string) {
-			if hasTools {
+			if bufferForProtocol {
 				contentBuffer.WriteString(contentDelta)
 				reasoningBuffer.WriteString(reasoningDelta)
-				// Don't emit during tool call buffering
+				// Don't emit during tool-call or non-chat-completions protocol buffering
 				return
 			}
 
@@ -1127,12 +1238,14 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	finalAssistantContent := streamText
 	if hasTools {
 		var cleanedContent string
-		toolCalls, cleanedContent, _ = parseToolCallsFromResponse(contentBuffer.String())
+		toolCalls, cleanedContent, _ = parseToolCallsWithSchema(contentBuffer.String(), chatReq.Tools)
 		if len(toolCalls) > 0 {
 			finalAssistantContent = cleanedContent
 		} else {
-			finalAssistantContent = contentBuffer.String()
+			finalAssistantContent = applyStopSequences(contentBuffer.String(), chatReq.Stop)
 		}
+	} else {
+		finalAssistantContent = applyStopSequences(finalAssistantContent, chatReq.Stop)
 	}
 
 	finalReasoning := streamReasoning
@@ -1168,6 +1281,22 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	}
 	if !cfg.TemporaryChats && finalCid != "" {
 		storeAutoSession(clientKey, sessionModelKey, chatReq.Messages, storedContent, toolCalls, finalCid, finalRid, finalRcid)
+	}
+
+	if protocol == protocolAnthropic {
+		emitAnthropicStream(streamID, model.ID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		_, _ = callHost(methodHostStreamClose, streamCloseRequest{StreamID: streamID})
+		return
+	}
+	if protocol == protocolResponses {
+		emitResponsesStream(streamID, model.ID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		_, _ = callHost(methodHostStreamClose, streamCloseRequest{StreamID: streamID})
+		return
+	}
+	if protocol == protocolGemini {
+		emitGeminiNativeStream(streamID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		_, _ = callHost(methodHostStreamClose, streamCloseRequest{StreamID: streamID})
+		return
 	}
 
 	if hasTools {

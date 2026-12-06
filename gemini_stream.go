@@ -446,6 +446,66 @@ func extractGeneratedImages(payload []interface{}) []map[string]any {
 	return result
 }
 
+func collectGeneratedImageURLs(v any, seen map[string]bool, out *[]string) {
+	switch val := v.(type) {
+	case string:
+		if strings.HasPrefix(val, "https://lh3.googleusercontent.com/gg/") ||
+			strings.HasPrefix(val, "https://lh3.googleusercontent.com/rd-gg/") {
+			if !seen[val] {
+				seen[val] = true
+				*out = append(*out, val)
+			}
+		}
+	case []any:
+		for _, item := range val {
+			collectGeneratedImageURLs(item, seen, out)
+		}
+	}
+}
+
+func extractGeneratedImageURLs(payload []any) []string {
+	if len(payload) < 5 {
+		return nil
+	}
+	candidates, ok := payload[4].([]any)
+	if !ok || len(candidates) == 0 {
+		return nil
+	}
+	firstCandidate, ok := candidates[0].([]any)
+	if !ok {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var urls []string
+	if len(firstCandidate) > 4 {
+		collectGeneratedImageURLs(firstCandidate[4], seen, &urls)
+	}
+	if len(firstCandidate) > 12 {
+		collectGeneratedImageURLs(firstCandidate[12], seen, &urls)
+	}
+	return urls
+}
+
+func appendGeneratedImagesMarkdown(text string, urls []string) string {
+	if len(urls) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.WriteString(strings.TrimRight(text, "\r\n"))
+	for _, u := range urls {
+		if u == "" || strings.Contains(text, u) {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("![Generated Image](")
+		b.WriteString(u)
+		b.WriteByte(')')
+	}
+	return b.String()
+}
+
 func extractConversationMetadata(payload []interface{}) (cid, rid, rcid string) {
 	// cid and rid from payload[1]
 	if len(payload) >= 2 {
@@ -839,6 +899,8 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	var lastRawText string
 	var reasoningLabels []string
 	var images []map[string]any
+	var generatedImageURLs []string
+	seenImageURLs := make(map[string]bool)
 	var usage map[string]int
 	var cid, rid, rcid string
 
@@ -924,6 +986,12 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 				if imgs := extractGeneratedImages(payload); len(imgs) > 0 {
 					images = imgs
 				}
+				for _, u := range extractGeneratedImageURLs(payload) {
+					if !seenImageURLs[u] {
+						seenImageURLs[u] = true
+						generatedImageURLs = append(generatedImageURLs, u)
+					}
+				}
 				if c, r, rc := extractConversationMetadata(payload); c != "" || r != "" || rc != "" {
 					if c != "" {
 						cid = c
@@ -998,6 +1066,9 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	finalText := cleanResponseText(fullText.String())
 	if finalText == "" {
 		finalText = cleanResponseText(lastRawText)
+	}
+	if len(generatedImageURLs) > 0 {
+		finalText = appendGeneratedImagesMarkdown(finalText, generatedImageURLs)
 	}
 	// Write accumulated reasoning labels
 	if len(reasoningLabels) > 0 {

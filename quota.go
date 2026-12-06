@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -115,6 +118,159 @@ func parseGeminiUsageHTML(html string) (*GeminiUsageInfo, bool) {
 		unescaped = strings.ReplaceAll(unescaped, `\\`, `\`)
 		if info, ok := extractUsageInfoFromText(unescaped); ok {
 			return info, true
+		}
+	}
+
+	return nil, false
+}
+
+func geminiFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		f, err := strconv.ParseFloat(string(n), 64)
+		return f, err == nil
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func collectUsageRPCRecords(value any, records *[][]any) {
+	items, ok := value.([]any)
+	if !ok {
+		return
+	}
+	if len(items) >= 3 {
+		if tag, _ := items[0].(string); tag == "wrb.fr" {
+			if rpcID, _ := items[1].(string); rpcID == "jSf9Qc" {
+				*records = append(*records, items)
+				return
+			}
+		}
+	}
+	for _, item := range items {
+		collectUsageRPCRecords(item, records)
+	}
+}
+
+func extractRPCTimestamp(row []any) string {
+	outer, ok := geminiArrayValue(row, 3).([]any)
+	if !ok || len(outer) == 0 {
+		return ""
+	}
+	tsArr, ok := outer[0].([]any)
+	if !ok || len(tsArr) == 0 {
+		return ""
+	}
+	secF, ok := geminiFloat(geminiArrayValue(tsArr, 0))
+	if !ok || secF <= 0 {
+		return ""
+	}
+	nsecF, _ := geminiFloat(geminiArrayValue(tsArr, 1))
+	return time.Unix(int64(secF), int64(nsecF)).UTC().Format(time.RFC3339)
+}
+
+func parseGeminiUsageRPC(body []byte) (*GeminiUsageInfo, bool) {
+	trimmed := bytes.TrimSpace(body)
+	trimmed = bytes.TrimPrefix(trimmed, []byte(")]}'"))
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+
+	var records [][]any
+	for {
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			if err == io.EOF {
+				break
+			}
+			continue
+		}
+		collectUsageRPCRecords(value, &records)
+	}
+
+	for _, record := range records {
+		var payload []any
+		switch v := geminiArrayValue(record, 2).(type) {
+		case string:
+			d := json.NewDecoder(strings.NewReader(v))
+			d.UseNumber()
+			if err := d.Decode(&payload); err != nil {
+				continue
+			}
+		case []any:
+			payload = v
+		default:
+			continue
+		}
+
+		tierName := ""
+		if tierCode, ok := geminiInteger(geminiArrayValue(payload, 0)); ok {
+			switch tierCode {
+			case 1:
+				tierName = "Free"
+			case 2:
+				tierName = "Pro"
+			case 3, 6:
+				tierName = "Ultra"
+			case 4:
+				tierName = "Plus"
+			}
+		}
+
+		rows, _ := geminiArrayValue(payload, 1).([]any)
+		var pools []GeminiUsagePool
+		var credits string
+
+		for _, rawRow := range rows {
+			row, ok := rawRow.([]any)
+			if !ok {
+				continue
+			}
+			kind, ok := geminiInteger(geminiArrayValue(row, 2))
+			if !ok {
+				continue
+			}
+			switch kind {
+			case 1, 2:
+				pctUsed, _ := geminiFloat(geminiArrayValue(row, 1))
+				poolType := "GXU_FIVE_HOURLY"
+				if kind == 2 {
+					poolType = "GXU_WEEKLY"
+				}
+				pool := GeminiUsagePool{
+					PoolType:       poolType,
+					PercentageUsed: pctUsed,
+				}
+				if ts := extractRPCTimestamp(row); ts != "" {
+					pool.GXU = &struct {
+						WindowRefreshesAt string `json:"windowRefreshesAt"`
+					}{WindowRefreshesAt: ts}
+				}
+				pools = append(pools, pool)
+			case 3:
+				if val, ok := geminiFloat(geminiArrayValue(row, 0)); ok {
+					credits = fmt.Sprintf("%.0f", val)
+				}
+			}
+		}
+
+		if credits != "" {
+			for i := range pools {
+				if pools[i].RemainingCredits == "" {
+					pools[i].RemainingCredits = credits
+				}
+			}
+		}
+		if len(pools) > 0 {
+			return &GeminiUsageInfo{
+				SubscriptionTier: tierName,
+				Pools:            pools,
+			}, true
 		}
 	}
 

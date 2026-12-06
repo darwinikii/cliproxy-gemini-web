@@ -492,11 +492,11 @@ func TestPluginRegistrationCapabilities(t *testing.T) {
 		"RequestInterceptor":         false,
 		"ModelRegistrar":             true,
 		"ModelProvider":              true,
-		"ModelRouter":                false,
+		"ModelRouter":                true,
 		"Executor":                   true,
 		"ExecutorModelScope":         "oauth",
-		"ExecutorInputFormats":       []string{"chat-completions"},
-		"ExecutorOutputFormats":      []string{"chat-completions"},
+		"ExecutorInputFormats":       []string{"chat-completions", "responses", "anthropic", "gemini"},
+		"ExecutorOutputFormats":      []string{"chat-completions", "responses", "anthropic", "gemini"},
 		"ManagementAPI":              true,
 		"QuotaProvider":              true,
 		"AuthProvider":               true,
@@ -736,5 +736,41 @@ func TestBuildQuotaForClientRealUsagePools(t *testing.T) {
 	}
 	if buckets[1].Window != "weekly" || buckets[1].RemainingFraction != 0.90 || buckets[1].ResetTime != "2026-12-13T09:06:20Z" {
 		t.Errorf("unexpected weekly bucket: %+v", buckets[1])
+	}
+}
+
+func TestParseUsageRPCResponse(t *testing.T) {
+	innerPayload := `[2,[[null,0.125,1,[[1765065980,0]]],[null,0.05,2,[[1765616780,0]]],[2400,null,3,null]]]`
+	envelopeJSON, err := json.Marshal([][]any{
+		{"wrb.fr", "jSf9Qc", innerPayload, nil, nil, nil, "generic"},
+	})
+	if err != nil {
+		t.Fatalf("marshal rpc envelope: %v", err)
+	}
+	body := append([]byte(")]}'\n\n"), envelopeJSON...)
+
+	info, ok := parseGeminiUsageRPC(body)
+	if !ok || info == nil {
+		t.Fatal("expected parseGeminiUsageRPC to succeed")
+	}
+	if info.SubscriptionTier != "Pro" {
+		t.Errorf("SubscriptionTier = %q, want Pro", info.SubscriptionTier)
+	}
+	if len(info.Pools) != 2 {
+		t.Fatalf("len(Pools) = %d, want 2", len(info.Pools))
+	}
+	if info.Pools[0].PoolType != "GXU_FIVE_HOURLY" || info.Pools[0].PercentageUsed != 0.125 || info.Pools[0].RemainingCredits != "2400" {
+		t.Errorf("unexpected pool[0]: %+v", info.Pools[0])
+	}
+	want5h := time.Unix(1765065980, 0).UTC().Format(time.RFC3339)
+	if info.Pools[0].GXU == nil || info.Pools[0].GXU.WindowRefreshesAt != want5h {
+		t.Errorf("pool[0].GXU = %+v, want %q", info.Pools[0].GXU, want5h)
+	}
+	if info.Pools[1].PoolType != "GXU_WEEKLY" || info.Pools[1].PercentageUsed != 0.05 || info.Pools[1].RemainingCredits != "2400" {
+		t.Errorf("unexpected pool[1]: %+v", info.Pools[1])
+	}
+	wantWeekly := time.Unix(1765616780, 0).UTC().Format(time.RFC3339)
+	if info.Pools[1].GXU == nil || info.Pools[1].GXU.WindowRefreshesAt != wantWeekly {
+		t.Errorf("pool[1].GXU = %+v, want %q", info.Pools[1].GXU, wantWeekly)
 	}
 }

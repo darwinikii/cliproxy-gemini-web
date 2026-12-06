@@ -156,8 +156,8 @@ func TestBuildChatPromptWithTools(t *testing.T) {
 	if !strings.Contains(prompt, "get_weather") {
 		t.Error("tool name not in output")
 	}
-	if !strings.Contains(prompt, "```tool_calls") {
-		t.Error("tool_calls fence not in output")
+	if !strings.Contains(prompt, "[Call:tool_name]") || !strings.Contains(prompt, "[Arg:param_name]") {
+		t.Error("tag tool-call format not in output")
 	}
 }
 
@@ -218,8 +218,8 @@ func TestWriteToolInstruction(t *testing.T) {
 	if !strings.Contains(output, "tool1") || !strings.Contains(output, "tool2") {
 		t.Error("tool names missing")
 	}
-	if !strings.Contains(output, "```tool_calls") {
-		t.Error("tool_calls fence missing")
+	if !strings.Contains(output, "[Call:tool_name]") || !strings.Contains(output, "[Arg:param_name]") {
+		t.Error("tag tool-call format missing")
 	}
 }
 
@@ -631,6 +631,123 @@ func TestBuildChatPromptWithAnchorAndToolFooter(t *testing.T) {
 	}
 	if !strings.Contains(prompt[footerPos:], "terminal, write_file") {
 		t.Errorf("expected available tool names in footer, got: %q", prompt[footerPos:])
+	}
+}
+
+func TestParseTagToolCallsAndSchema(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"execute_code","parameters":{"type":"object","properties":{"code":{"type":"string"},"timeout":{"type":"integer"},"dry_run":{"type":"boolean"},"tags":{"type":"array"},"meta":{"type":"object"}}}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}`),
+	}
+
+	// 1. Raw Python with quotes, regex, newlines, and nested triple backticks using 4-backtick outer fence
+	pyCode := "import re\nINC_RE = re.compile(r'^#\\s*include')\ndoc = '''\n```python\nprint(\"hi\")\n```\n'''\n"
+	resp1 := "Running script now.\n[Call:execute_code]\n[Arg:code]\n````python\n" + pyCode + "\n````\n[/Arg]\n[Arg:timeout]\n```\n30\n```\n[/Arg]\n[Arg:dry_run]\n```\ntrue\n```\n[/Arg]\n[Arg:tags]\n```\n[\"a\",\"b\"]\n```\n[/Arg]\n[Arg:meta]\n```\n{\"k\":1}\n```\n[/Arg]\n[/Call]\n"
+
+	calls, clean, ok := parseToolCallsWithSchema(resp1, tools)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected 1 tag tool call, ok=%v len=%d", ok, len(calls))
+	}
+	if calls[0].Function.Name != "execute_code" {
+		t.Errorf("name = %q, want execute_code", calls[0].Function.Name)
+	}
+	if clean != "Running script now." {
+		t.Errorf("clean = %q, want %q", clean, "Running script now.")
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments JSON invalid: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	if args["code"] != pyCode {
+		t.Errorf("code mismatch:\ngot:  %q\nwant: %q", args["code"], pyCode)
+	}
+	if args["timeout"] != float64(30) {
+		t.Errorf("timeout = %#v, want 30", args["timeout"])
+	}
+	if args["dry_run"] != true {
+		t.Errorf("dry_run = %#v, want true", args["dry_run"])
+	}
+	if tags, ok := args["tags"].([]any); !ok || len(tags) != 2 {
+		t.Errorf("tags = %#v, want [a b]", args["tags"])
+	}
+	if meta, ok := args["meta"].(map[string]any); !ok || meta["k"] != float64(1) {
+		t.Errorf("meta = %#v, want {k:1}", args["meta"])
+	}
+
+	// 2. Multiple [Call:...] blocks + Markdown-escaped brackets \[Call:read_file\]
+	resp2 := `\[Call:read_file\]` + "\n" + `\[Arg:path\]` + "\n```\nREADME.md\n```\n" + `\[/Arg\]` + "\n" + `\[/Call\]` +
+		"\n[Call:read_file]\n[Arg:path]\n```\ngo.mod\n```\n[/Arg]\n[/Call]"
+	calls2, clean2, ok2 := parseToolCallsWithSchema(resp2, tools)
+	if !ok2 || len(calls2) != 2 {
+		t.Fatalf("expected 2 tag tool calls, ok=%v len=%d", ok2, len(calls2))
+	}
+	if clean2 != "" {
+		t.Errorf("clean2 = %q, want empty", clean2)
+	}
+	if calls2[0].Function.Arguments != `{"path":"README.md"}` {
+		t.Errorf("calls2[0].Arguments = %q", calls2[0].Function.Arguments)
+	}
+	if calls2[1].Function.Arguments != `{"path":"go.mod"}` {
+		t.Errorf("calls2[1].Arguments = %q", calls2[1].Function.Arguments)
+	}
+}
+
+func TestToolChoiceAndStopSequences(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"terminal","parameters":{}}}`),
+	}
+
+	// tool_choice: "none" suppresses tool instructions and footer
+	reqNone := chatCompletionRequest{
+		Model:      "gemini-4-neon",
+		Messages:   []chatMessage{{Role: "user", Content: json.RawMessage(`"Hello"`)}},
+		Tools:      tools,
+		ToolChoice: "none",
+	}
+	promptNone, err := buildChatPrompt(reqNone)
+	if err != nil {
+		t.Fatalf("buildChatPrompt none: %v", err)
+	}
+	if strings.Contains(promptNone, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") || strings.Contains(promptNone, "[ACTIVE CLIENT TOOLS REMINDER]") {
+		t.Errorf("tool_choice=none should suppress tool instructions, got: %q", promptNone)
+	}
+
+	// tool_choice: "required"
+	reqReq := chatCompletionRequest{
+		Model:      "gemini-4-neon",
+		Messages:   []chatMessage{{Role: "user", Content: json.RawMessage(`"Run it"`)}},
+		Tools:      tools,
+		ToolChoice: "required",
+	}
+	promptReq, err := buildChatPrompt(reqReq)
+	if err != nil {
+		t.Fatalf("buildChatPrompt required: %v", err)
+	}
+	if !strings.Contains(promptReq, "TOOL CHOICE REQUIRED: You MUST invoke at least one") {
+		t.Errorf("expected required tool_choice instruction, got: %q", promptReq)
+	}
+
+	// tool_choice: explicit function object
+	reqFn := chatCompletionRequest{
+		Model:      "gemini-4-neon",
+		Messages:   []chatMessage{{Role: "user", Content: json.RawMessage(`"Run it"`)}},
+		Tools:      tools,
+		ToolChoice: map[string]any{"type": "function", "function": map[string]any{"name": "terminal"}},
+	}
+	promptFn, err := buildChatPrompt(reqFn)
+	if err != nil {
+		t.Fatalf("buildChatPrompt function: %v", err)
+	}
+	if !strings.Contains(promptFn, `TOOL CHOICE REQUIRED: You MUST invoke the tool "terminal"`) {
+		t.Errorf("expected forced tool_choice instruction, got: %q", promptFn)
+	}
+
+	// Stop sequence truncation (single string & array)
+	if got := applyStopSequences("Hello world END trailing", json.RawMessage(`"END"`)); got != "Hello world " {
+		t.Errorf("applyStopSequences(string) = %q, want %q", got, "Hello world ")
+	}
+	if got := applyStopSequences("line1\nSTOP2\nSTOP1", json.RawMessage(`["STOP1","STOP2"]`)); got != "line1\n" {
+		t.Errorf("applyStopSequences(array) = %q, want %q", got, "line1\n")
 	}
 }
 
