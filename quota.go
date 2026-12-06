@@ -287,13 +287,13 @@ func buildQuotaForClient(clientKey string, client *Client) quotaFetchResponse {
 
 	groups := []quotaGroup{
 		{
-			DisplayName: "Account Tier & Session",
+			DisplayName: "Gemini Web — Account Tier & Session",
 			Buckets:     []quotaBucket{sessionBucket},
 		},
 	}
 	if len(modelBuckets) > 0 {
 		groups = append(groups, quotaGroup{
-			DisplayName: "Models",
+			DisplayName: "Gemini Web — Models",
 			Buckets:     modelBuckets,
 		})
 	}

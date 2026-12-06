@@ -565,8 +565,14 @@ func TestHandleMethodQuota(t *testing.T) {
 	if err := json.Unmarshal(env.Result, &fetchResp); err != nil {
 		t.Fatalf("unmarshal quota.fetch: %v", err)
 	}
-	if len(fetchResp.Groups) == 0 {
-		t.Error("expected at least one quota group")
+	if len(fetchResp.Groups) != 2 {
+		t.Fatalf("expected 2 quota groups, got %d", len(fetchResp.Groups))
+	}
+	if fetchResp.Groups[0].DisplayName != "Gemini Web — Account Tier & Session" {
+		t.Errorf("Groups[0].DisplayName = %q, want %q", fetchResp.Groups[0].DisplayName, "Gemini Web — Account Tier & Session")
+	}
+	if fetchResp.Groups[1].DisplayName != "Gemini Web — Models" {
+		t.Errorf("Groups[1].DisplayName = %q, want %q", fetchResp.Groups[1].DisplayName, "Gemini Web — Models")
 	}
 
 	// quota.reset
