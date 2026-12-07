@@ -255,14 +255,29 @@ type bardError struct {
 func (e *bardError) Error() string { return e.msg }
 
 func isErrorReply(text string, replies []string) bool {
-	text = strings.TrimSpace(text)
-	if text == "" {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
 		return false
 	}
 	for _, r := range replies {
-		if r = strings.TrimSpace(r); r != "" && strings.EqualFold(text, r) {
+		if r = strings.TrimSpace(r); r != "" && strings.EqualFold(trimmed, r) {
 			return true
 		}
+	}
+	return false
+}
+
+func extractFailureReplyFlag(payload []interface{}) bool {
+	if len(payload) <= 31 {
+		return false
+	}
+	switch v := payload[31].(type) {
+	case bool:
+		return v
+	case float64:
+		return v == 1
+	case int:
+		return v == 1
 	}
 	return false
 }
@@ -909,6 +924,7 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	var fullReasoning strings.Builder
 	var lastRawText string
 	var hadErrorReply bool
+	var flaggedFailureReply bool
 	var reasoningLabels []string
 	var images []map[string]any
 	var generatedImageURLs []string
@@ -982,10 +998,16 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 					}
 				}
 
+				if len(payload) > 31 && payload[31] != nil {
+					flaggedFailureReply = extractFailureReplyFlag(payload)
+				}
+
 				if text, _ := extractTextFromPayload(payload); text != "" {
 					cleaned := cleanResponseText(text)
 					if isErrorReply(cleaned, errorReplies) {
 						hadErrorReply = true
+					} else if flaggedFailureReply {
+						// Suppress deltas while Gemini marks this frame as FailureReply (payload[31])
 					} else if strings.HasPrefix(cleaned, lastRawText) {
 						delta := cleaned[len(lastRawText):]
 						lastRawText = cleaned
@@ -1043,10 +1065,15 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 						if ok {
 							var payload []interface{}
 							if err := json.Unmarshal([]byte(payloadStr), &payload); err == nil {
+								if len(payload) > 31 && payload[31] != nil {
+									flaggedFailureReply = extractFailureReplyFlag(payload)
+								}
 								if text, _ := extractTextFromPayload(payload); text != "" {
 									cleaned := cleanResponseText(text)
 									if isErrorReply(cleaned, errorReplies) {
 										hadErrorReply = true
+									} else if flaggedFailureReply {
+										// Suppress deltas while Gemini marks this frame as FailureReply (payload[31])
 									} else if strings.HasPrefix(cleaned, lastRawText) {
 										delta := cleaned[len(lastRawText):]
 										lastRawText = cleaned
@@ -1094,7 +1121,7 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	}
 	finalReasoning := strings.TrimSpace(fullReasoning.String())
 
-	if isErrorReply(finalText, errorReplies) || (finalText == "" && hadErrorReply) {
+	if flaggedFailureReply || isErrorReply(finalText, errorReplies) || (finalText == "" && hadErrorReply) {
 		return "", "", nil, nil, "", "", "", errGeminiErrorReply
 	}
 

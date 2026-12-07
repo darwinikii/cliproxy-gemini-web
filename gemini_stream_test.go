@@ -332,6 +332,7 @@ func TestCleanResponseText(t *testing.T) {
 func TestIsErrorReply(t *testing.T) {
 	replies := []string{
 		"I seem to be encountering an error. Can I try something else for you?",
+		"I encountered an error doing what you asked. Could you try again?",
 		"Something went wrong. Please try again.",
 	}
 
@@ -343,6 +344,8 @@ func TestIsErrorReply(t *testing.T) {
 		{"exact match", "I seem to be encountering an error. Can I try something else for you?", true},
 		{"case insensitive", "I SEEM TO BE ENCOUNTERING AN ERROR. CAN I TRY SOMETHING ELSE FOR YOU?", true},
 		{"whitespace trimmed", "  Something went wrong. Please try again.  ", true},
+		{"truncated canned error prefix", "I encountered an error doing what you asked. Could", false},
+		{"short prefix ignored", "I encountered", false},
 		{"partial match", "I seem to be encountering an error but continuing.", false},
 		{"empty", "", false},
 	}
@@ -624,5 +627,115 @@ func TestExecuteGeminiStreamSkipsCannedErrorBeforeReplacement(t *testing.T) {
 	}
 	if emitted.Len() != 0 {
 		t.Errorf("expected no deltas emitted for error-only stream, got: %q", emitted.String())
+	}
+}
+
+func TestExecuteGeminiStreamFailureReplyFlag(t *testing.T) {
+	makeFlaggedFrame := func(text string, flag any) string {
+		payload := make([]interface{}, 32)
+		payload[1] = []interface{}{"c_1", "r_1"}
+		payload[4] = []interface{}{
+			[]interface{}{"rc_1", []interface{}{text}},
+		}
+		payload[31] = flag
+		payloadBytes, _ := json.Marshal(payload)
+		frame := []interface{}{
+			[]interface{}{"wrb.fr", nil, string(payloadBytes)},
+		}
+		frameBytes, _ := json.Marshal(frame)
+		return string(frameBytes) + "\n"
+	}
+
+	truncatedErr := "I encountered an error doing what you asked. Could"
+	model := geminiModel{ModelNumber: 2, Capacity: 1, CapacityField: 12}
+
+	for _, tc := range []struct {
+		name string
+		flag any
+	}{
+		{"bool true", true},
+		{"numeric 1", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockBody := ")]}'\n" + makeFlaggedFrame(truncatedErr, tc.flag) + "[[\"e\",4,null,null,123]]\n"
+			client := &Client{
+				at:           "test-at",
+				buildLabel:   "test-bl",
+				sessionID:    "test-sid",
+				language:     "en",
+				errorReplies: defaultErrorReplies,
+				httpClient: &http.Client{
+					Transport: streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(mockBody)),
+							Header:     make(http.Header),
+						}, nil
+					}),
+				},
+			}
+			var emitted strings.Builder
+			_, _, _, _, _, _, _, err := executeGeminiStream(
+				context.Background(),
+				client,
+				"test prompt",
+				model,
+				0,
+				nil,
+				nil,
+				false,
+				nil,
+				func(contentDelta, reasoningDelta string) {
+					emitted.WriteString(contentDelta)
+				},
+			)
+			if !errors.Is(err, errGeminiErrorReply) {
+				t.Errorf("expected errGeminiErrorReply when payload[31]=%v, got: %v", tc.flag, err)
+			}
+			if emitted.Len() != 0 {
+				t.Errorf("expected zero deltas emitted when payload[31]=%v, got: %q", tc.flag, emitted.String())
+			}
+		})
+	}
+
+	// Normal prose (even starting with "I encountered...") when payload[31] is false/nil succeeds normally
+	normalText := "I encountered an interesting edge case while analyzing your logs."
+	normalBody := ")]}'\n" + makeFlaggedFrame(normalText, false) + "[[\"e\",4,null,null,123]]\n"
+	client := &Client{
+		at:           "test-at",
+		buildLabel:   "test-bl",
+		sessionID:    "test-sid",
+		language:     "en",
+		errorReplies: defaultErrorReplies,
+		httpClient: &http.Client{
+			Transport: streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(normalBody)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	}
+	var emitted strings.Builder
+	finalText, _, _, _, _, _, _, err := executeGeminiStream(
+		context.Background(),
+		client,
+		"test prompt",
+		model,
+		0,
+		nil,
+		nil,
+		false,
+		nil,
+		func(contentDelta, reasoningDelta string) {
+			emitted.WriteString(contentDelta)
+		},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error for normal prose with payload[31]=false: %v", err)
+	}
+	if finalText != normalText || emitted.String() != normalText {
+		t.Errorf("got finalText=%q emitted=%q, want %q", finalText, emitted.String(), normalText)
 	}
 }
