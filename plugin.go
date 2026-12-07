@@ -738,9 +738,8 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	sessionModelKey := normalizeSessionModelKey(chatReq.Model, cfg.DefaultModel)
 	var metadata []interface{}
 	var matchedIdx int
-	var toolsAlreadyDeclared bool
 	var isEmptyRetry bool
-	client, clientKey, metadata, matchedIdx, toolsAlreadyDeclared, isEmptyRetry = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
+	client, clientKey, metadata, matchedIdx, _, isEmptyRetry = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
 
 	// Only initialize if not anonymous and not already healthy
 	if !client.anonymous && !client.IsHealthy() {
@@ -751,7 +750,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		}
 	}
 
-	prompt, staged, err := applyPromptBudgetWithStage(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, cfg.MaxPromptAction)
+	prompt, staged, err := applyPromptBudgetWithStage(chatReq, matchedIdx, false, cfg.MaxPromptBytes, cfg.MaxPromptAction)
 	if err != nil {
 		return executorResponse{}, err
 	}
@@ -768,13 +767,13 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 
 	if staged != nil {
 		if client.anonymous {
-			if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, "trim"); fbErr == nil {
+			if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, false, cfg.MaxPromptBytes, "trim"); fbErr == nil {
 				prompt = fallbackPrompt
 			}
 		} else {
 			if stagedUploaded, stageErr := client.uploadRequestFiles(ctx, []uploadInput{*staged}, client.cookieHeader); stageErr == nil {
 				uploadedFiles = append(uploadedFiles, stagedUploaded...)
-			} else if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, "trim"); fbErr == nil {
+			} else if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, false, cfg.MaxPromptBytes, "trim"); fbErr == nil {
 				prompt = fallbackPrompt
 			}
 		}
@@ -1000,9 +999,8 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	sessionModelKey := normalizeSessionModelKey(chatReq.Model, cfg.DefaultModel)
 	var metadata []interface{}
 	var matchedIdx int
-	var toolsAlreadyDeclared bool
 	var isEmptyRetry bool
-	client, clientKey, metadata, matchedIdx, toolsAlreadyDeclared, isEmptyRetry = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
+	client, clientKey, metadata, matchedIdx, _, isEmptyRetry = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
 
 	if !client.anonymous && !client.IsHealthy() {
 		ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1024,7 +1022,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		}
 	}
 
-	prompt, staged, err := applyPromptBudgetWithStage(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, cfg.MaxPromptAction)
+	prompt, staged, err := applyPromptBudgetWithStage(chatReq, matchedIdx, false, cfg.MaxPromptBytes, cfg.MaxPromptAction)
 	if err != nil {
 		pe := asPluginError(err)
 		closeReq := streamCloseRequest{
@@ -1069,13 +1067,13 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 
 	if staged != nil {
 		if client.anonymous {
-			if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, "trim"); fbErr == nil {
+			if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, false, cfg.MaxPromptBytes, "trim"); fbErr == nil {
 				prompt = fallbackPrompt
 			}
 		} else {
 			if stagedUploaded, stageErr := client.uploadRequestFiles(ctx, []uploadInput{*staged}, client.cookieHeader); stageErr == nil {
 				uploadedFiles = append(uploadedFiles, stagedUploaded...)
-			} else if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, "trim"); fbErr == nil {
+			} else if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, false, cfg.MaxPromptBytes, "trim"); fbErr == nil {
 				prompt = fallbackPrompt
 			}
 		}
