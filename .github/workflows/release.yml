@@ -15,7 +15,6 @@ env:
 jobs:
   test:
     name: Test
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -51,6 +50,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            VERSION="0.0.0-test"
+          fi
           mkdir -p dist
           LIB_NAME="${PLUGIN_ID}.so"
           ARCHIVE_NAME="${PLUGIN_ID}_${VERSION}_linux_${{ matrix.goarch }}.zip"
@@ -77,6 +79,63 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  build-darwin:
+    name: Build darwin/${{ matrix.goarch }} (zig cc)
+    needs: test
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: amd64
+            zig_target: x86_64-macos
+          - goarch: arm64
+            zig_target: aarch64-macos
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: false
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: "0.13.0"
+      - name: Build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            VERSION="0.0.0-test"
+          fi
+          mkdir -p dist
+          LIB_NAME="${PLUGIN_ID}.dylib"
+          ARCHIVE_NAME="${PLUGIN_ID}_${VERSION}_darwin_${{ matrix.goarch }}.zip"
+          export CC="zig cc -target ${{ matrix.zig_target }}"
+          export CXX="zig c++ -target ${{ matrix.zig_target }}"
+          if [ "${{ matrix.goarch }}" = "amd64" ]; then
+            export GOAMD64=v1
+          else
+            export GOARM64=v8.0
+          fi
+          CGO_ENABLED=1 GOOS=darwin GOARCH=${{ matrix.goarch }} \
+            go build -trimpath -buildmode=c-shared \
+            -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
+            -o "dist/${LIB_NAME}" .
+          rm -f dist/*.h
+          go run scripts/package-release.go \
+            -library "dist/${LIB_NAME}" \
+            -archive "dist/${ARCHIVE_NAME}" \
+            -checksum "dist/${ARCHIVE_NAME}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-darwin-${{ matrix.goarch }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
   build-windows:
     name: Build windows/amd64
     needs: test
@@ -93,6 +152,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            VERSION="0.0.0-test"
+          fi
           mkdir -p dist
           LIB_NAME="${PLUGIN_ID}.dll"
           ARCHIVE_NAME="${PLUGIN_ID}_${VERSION}_windows_amd64.zip"
@@ -116,7 +178,8 @@ jobs:
 
   release:
     name: Release
-    needs: [build-linux, build-windows]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [build-linux, build-darwin, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
