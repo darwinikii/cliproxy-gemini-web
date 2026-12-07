@@ -583,15 +583,19 @@ func extractUsageMetadata(payload []interface{}) map[string]int {
 }
 
 var (
-	citationMarkerRe    = regexp.MustCompile(`[ \t]*\[cite:[ \t]*\d+(?:[ \t]*,[ \t]*\d+)*\]`)
-	citeStartMarkerRe   = regexp.MustCompile(`[ \t]*\[cite_start\]`)
-	codeFenceArtifactRe = regexp.MustCompile("^([ \t]*```[^\\s?]*)\\?(?:code_reference|code_stdout)(?:&[A-Za-z0-9_.=&%~-]*)?[ \t\r]*$")
-	cardContentURLRe    = regexp.MustCompile(`http://googleusercontent\.com/card_content/\d+`)
-	ctrl94Re            = regexp.MustCompile(`<ctrl94>thought`)
-	ctrl95Re            = regexp.MustCompile(`<ctrl95>`)
-	webImageTagRe       = regexp.MustCompile(`(?s)<Image\b[^>]*/>`)
-	webFollowUpTagRe    = regexp.MustCompile(`(?s)<FollowUp\b[^>]*/>`)
-	multiNewlineRe      = regexp.MustCompile("\n{3,}")
+	citationMarkerRe              = regexp.MustCompile(`[ \t]*\[cite:[ \t]*\d+(?:[ \t]*,[ \t]*\d+)*\]`)
+	citeStartMarkerRe             = regexp.MustCompile(`[ \t]*\[cite_start\]`)
+	codeFenceArtifactRe           = regexp.MustCompile("^([ \t]*```[^\\s?]*)\\?(?:code_reference|code_stdout)(?:&[A-Za-z0-9_.=&%~-]*)?[ \t\r]*$")
+	cardContentURLRe              = regexp.MustCompile(`http://googleusercontent\.com/card_content/\d+`)
+	ctrl94Re                      = regexp.MustCompile(`<ctrl94>thought`)
+	ctrl95Re                      = regexp.MustCompile(`<ctrl95>`)
+	webImageTagRe                 = regexp.MustCompile(`(?s)<Image\b[^>]*/>`)
+	webFollowUpTagRe              = regexp.MustCompile(`(?s)<FollowUp\b[^>]*/>`)
+	webElicitationsGroupRe        = regexp.MustCompile(`(?s)<ElicitationsGroup\b[^>]*>.*?</ElicitationsGroup>`)
+	webElicitationsGroupPartialRe = regexp.MustCompile(`(?s)<ElicitationsGroup\b.*$`)
+	webElicitationSelfClosingRe   = regexp.MustCompile(`(?s)<Elicitation\b[^>]*/>`)
+	webElicitationBlockRe         = regexp.MustCompile(`(?s)<Elicitation\b(?:[^>]*[^/>])?>.*?</Elicitation>`)
+	multiNewlineRe                = regexp.MustCompile("\n{3,}")
 )
 
 func cleanResponseText(text string) string {
@@ -612,10 +616,14 @@ func cleanResponseText(text string) string {
 	}
 	text = strings.Join(lines, "\n")
 
-	// Remove card content URLs and Gemini Web UI custom self-closing tags
+	// Remove card content URLs and Gemini Web UI custom tags
 	text = cardContentURLRe.ReplaceAllString(text, "")
 	text = webImageTagRe.ReplaceAllString(text, "")
 	text = webFollowUpTagRe.ReplaceAllString(text, "")
+	text = webElicitationsGroupRe.ReplaceAllString(text, "")
+	text = webElicitationsGroupPartialRe.ReplaceAllString(text, "")
+	text = webElicitationSelfClosingRe.ReplaceAllString(text, "")
+	text = webElicitationBlockRe.ReplaceAllString(text, "")
 
 	// Collapse excess blank lines left by removals (never collapse horizontal spaces / code indentation)
 	text = multiNewlineRe.ReplaceAllString(text, "\n\n")

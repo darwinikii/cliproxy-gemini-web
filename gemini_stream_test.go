@@ -479,3 +479,39 @@ func TestBuildGeminiModelHeaders(t *testing.T) {
 		t.Error("x-goog-ext-73010989-jspb should be [0]")
 	}
 }
+
+func TestCleanResponseTextElicitations(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name: "complete ElicitationsGroup block",
+			input: "Here is your answer.\n\n<ElicitationsGroup title=\"Next steps\">\n" +
+				"  <Elicitation label=\"Option 1\" prompt=\"Do 1\"/>\n" +
+				"  <Elicitation label=\"Option 2\">Do 2</Elicitation>\n" +
+				"</ElicitationsGroup>\n\n",
+			want: "Here is your answer.",
+		},
+		{
+			name:  "standalone self-closing and paired Elicitation tags",
+			input: "First line.\n<Elicitation label=\"Quick chip\"/>\nMiddle line.\n<Elicitation id=\"2\">Chip body</Elicitation>\nLast line.",
+			want:  "First line.\n\nMiddle line.\n\nLast line.",
+		},
+		{
+			name:  "partial unclosed trailing ElicitationsGroup during streaming",
+			input: "Streaming answer so far.\n\n<ElicitationsGroup title=\"Suggestions\">\n  <Elicitation label=\"Par",
+			want:  "Streaming answer so far.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := cleanResponseText(tt.input)
+			if got != tt.want {
+				t.Errorf("cleanResponseText() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
