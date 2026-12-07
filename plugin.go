@@ -875,8 +875,27 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 
 	// Parse tool calls from response if tools were provided
 	var toolCalls []openAIToolCall
-	if len(chatReq.Tools) > 0 {
+	tcMode, _ := parseToolChoice(chatReq.ToolChoice)
+	if len(chatReq.Tools) > 0 && tcMode != "none" {
 		toolCalls, finalText, _ = parseToolCallsWithSchema(finalText, chatReq.Tools)
+		if len(toolCalls) == 0 && misreportsTools(finalText, chatReq.Tools) {
+			correctedPrompt := buildToolRefusalCorrectionPrompt(prompt, chatReq.Tools)
+			retryText, retryReasoning, _, retryUsage, retryCid, retryRid, retryRcid, retryErr := executeGeminiNonStream(ctx, client, correctedPrompt, model, thinkingLevel, metadata, uploadedFiles, temporary, extra)
+			if retryErr == nil {
+				retryCalls, retryClean, _ := parseToolCallsWithSchema(retryText, chatReq.Tools)
+				if len(retryCalls) == 0 {
+					retryClean = cleanJSONResponse(retryClean, chatReq.ResponseFormat)
+					retryClean = applyStopSequences(retryClean, chatReq.Stop)
+				}
+				if len(retryCalls) > 0 || strings.TrimSpace(retryClean) != "" {
+					toolCalls = retryCalls
+					finalText = retryClean
+					finalReasoning = retryReasoning
+					finalUsage = retryUsage
+					finalCid, finalRid, finalRcid = retryCid, retryRid, retryRcid
+				}
+			}
+		}
 	}
 	if len(toolCalls) == 0 {
 		finalText = cleanJSONResponse(finalText, chatReq.ResponseFormat)
@@ -1251,13 +1270,46 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	// Handle tool calls in streaming mode
 	var toolCalls []openAIToolCall
 	finalAssistantContent := streamText
-	if hasTools {
+	tcMode, _ := parseToolChoice(chatReq.ToolChoice)
+	if hasTools && tcMode != "none" {
 		var cleanedContent string
 		toolCalls, cleanedContent, _ = parseToolCallsWithSchema(contentBuffer.String(), chatReq.Tools)
 		if len(toolCalls) > 0 {
 			finalAssistantContent = cleanedContent
 		} else {
 			finalAssistantContent = applyStopSequences(contentBuffer.String(), chatReq.Stop)
+		}
+		if len(toolCalls) == 0 && misreportsTools(finalAssistantContent, chatReq.Tools) {
+			correctedPrompt := buildToolRefusalCorrectionPrompt(prompt, chatReq.Tools)
+			var retryBuf strings.Builder
+			var retryReasonBuf strings.Builder
+			retryText, retryReasoning, _, retryUsage, retryCid, retryRid, retryRcid, retryErr := executeGeminiStream(ctx, client, correctedPrompt, model, thinkingLevel, metadata, uploadedFiles, temporary, extra, func(cDelta, rDelta string) {
+				retryBuf.WriteString(cDelta)
+				retryReasonBuf.WriteString(rDelta)
+			})
+			if retryErr == nil {
+				rawRetry := retryBuf.String()
+				if strings.TrimSpace(rawRetry) == "" {
+					rawRetry = retryText
+				}
+				retryCalls, retryClean, _ := parseToolCallsWithSchema(rawRetry, chatReq.Tools)
+				if len(retryCalls) == 0 {
+					retryClean = applyStopSequences(rawRetry, chatReq.Stop)
+				}
+				if len(retryCalls) > 0 || strings.TrimSpace(retryClean) != "" {
+					toolCalls = retryCalls
+					finalAssistantContent = retryClean
+					contentBuffer.Reset()
+					contentBuffer.WriteString(retryClean)
+					if strings.TrimSpace(retryReasoning) != "" {
+						streamReasoning = retryReasoning
+					} else if retryReasonBuf.Len() > 0 {
+						streamReasoning = retryReasonBuf.String()
+					}
+					finalUsage = retryUsage
+					finalCid, finalRid, finalRcid = retryCid, retryRid, retryRcid
+				}
+			}
 		}
 	} else {
 		finalAssistantContent = applyStopSequences(finalAssistantContent, chatReq.Stop)
