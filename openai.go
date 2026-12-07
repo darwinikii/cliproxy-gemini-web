@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -80,7 +81,122 @@ func buildChatPromptWithAnchor(req chatCompletionRequest, matchedIdx int) (strin
 	return buildChatPromptWithOptions(req, matchedIdx, false)
 }
 
-func buildChatPromptWithOptions(req chatCompletionRequest, matchedIdx int, toolsAlreadyDeclared bool) (string, error) {
+func escapeChatMLTokens(s string) string {
+	if !strings.Contains(s, "<|im_") {
+		return s
+	}
+	s = strings.ReplaceAll(s, "<|im_start|>", "&lt;|im_start|&gt;")
+	s = strings.ReplaceAll(s, "<|im_end|>", "&lt;|im_end|&gt;")
+	return s
+}
+
+func fenceForContent(s string) string {
+	maxRun := 0
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	if maxRun < 3 {
+		return "```"
+	}
+	return strings.Repeat("`", maxRun+1)
+}
+
+func collectToolNamesByID(messages []chatMessage) map[string]string {
+	toolNameByID := make(map[string]string)
+	for _, msg := range messages {
+		if len(msg.ToolCalls) == 0 || string(msg.ToolCalls) == "null" || string(msg.ToolCalls) == "[]" {
+			continue
+		}
+		var calls []struct {
+			ID       string `json:"id"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		}
+		if err := json.Unmarshal(msg.ToolCalls, &calls); err == nil {
+			for _, tc := range calls {
+				id := strings.TrimSpace(tc.ID)
+				name := strings.TrimSpace(tc.Function.Name)
+				if id != "" && name != "" {
+					toolNameByID[id] = name
+				}
+			}
+		}
+	}
+	return toolNameByID
+}
+
+func formatAssistantToolCallsAsXML(raw json.RawMessage, toolNameByID map[string]string) string {
+	var calls []struct {
+		ID       string `json:"id"`
+		Function struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(raw, &calls); err != nil || len(calls) == 0 {
+		return escapeChatMLTokens(compactJSON(string(raw)))
+	}
+
+	var b strings.Builder
+	b.WriteString("<function_calls>\n")
+	for _, tc := range calls {
+		name := strings.TrimSpace(tc.Function.Name)
+		if name == "" {
+			continue
+		}
+		if id := strings.TrimSpace(tc.ID); id != "" && toolNameByID != nil {
+			toolNameByID[id] = name
+		}
+		b.WriteString("<invoke name=\"")
+		b.WriteString(escapeChatMLTokens(name))
+		b.WriteString("\">\n")
+
+		normArgs := normalizeArguments(tc.Function.Arguments)
+		var argMap map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(normArgs), &argMap); err == nil {
+			keys := make([]string, 0, len(argMap))
+			for k := range argMap {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				rawVal := argMap[k]
+				valStr := ""
+				var decodedStr string
+				if err := json.Unmarshal(rawVal, &decodedStr); err == nil {
+					valStr = decodedStr
+				} else {
+					valStr = compactJSON(string(rawVal))
+				}
+				b.WriteString("<parameter name=\"")
+				b.WriteString(escapeChatMLTokens(k))
+				b.WriteString("\">")
+				b.WriteString(escapeChatMLTokens(valStr))
+				b.WriteString("</parameter>\n")
+			}
+		} else if strings.TrimSpace(normArgs) != "" && strings.TrimSpace(normArgs) != "{}" {
+			b.WriteString("<parameter name=\"raw\">")
+			b.WriteString(escapeChatMLTokens(normArgs))
+			b.WriteString("</parameter>\n")
+		}
+		b.WriteString("</invoke>\n")
+	}
+	b.WriteString("</function_calls>")
+	return b.String()
+}
+
+func buildPromptParts(req chatCompletionRequest, matchedIdx int, toolsAlreadyDeclared bool) (transcript string, suffix string, fastPath bool, err error) {
+	toolNameByID := collectToolNamesByID(req.Messages)
+
 	messages := req.Messages
 	if req.ConversationID != "" {
 		if matchedIdx >= 0 && matchedIdx < len(messages)-1 {
@@ -113,63 +229,132 @@ func buildChatPromptWithOptions(req chatCompletionRequest, matchedIdx int, tools
 	if req.ConversationID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && !toolsActive && !hasJSONResponseFormat(req.ResponseFormat) && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
 		content, err := messageContent(messages[0].Content)
 		if err != nil {
-			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
+			return "", "", false, pError(errorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
 		}
-		return content, nil
+		return content, "", true, nil
+	}
+
+	var suffixBuf strings.Builder
+	if toolsActive {
+		if !toolsAlreadyDeclared {
+			writeToolInstructionWithChoice(&suffixBuf, req.Tools, tcMode, tcForced)
+		}
+		writeToolReminderFooterWithChoice(&suffixBuf, req.Tools, tcMode, tcForced)
+	}
+	if hasJSONResponseFormat(req.ResponseFormat) {
+		writeResponseFormatInstruction(&suffixBuf, req.ResponseFormat)
+	}
+	suffix = strings.TrimSpace(suffixBuf.String())
+
+	// Collect leading system/developer messages as plain text before ChatML blocks
+	leadIdx := 0
+	var leadingParts []string
+	if req.ConversationID == "" && (len(messages) > 1 || suffix != "") {
+		leadingParts = append(leadingParts, strings.TrimSpace(bridgePreamble(false)))
+	}
+	for leadIdx < len(messages) {
+		role := strings.TrimSpace(strings.ToLower(messages[leadIdx].Role))
+		if role != "system" && role != "developer" {
+			break
+		}
+		content, err := messageContent(messages[leadIdx].Content)
+		if err != nil {
+			return "", "", false, pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", leadIdx+1, err), http.StatusBadRequest)
+		}
+		if trimmed := strings.TrimSpace(escapeChatMLTokens(content)); trimmed != "" {
+			leadingParts = append(leadingParts, trimmed)
+		}
+		leadIdx++
 	}
 
 	var b strings.Builder
-	if req.ConversationID == "" {
-		b.WriteString(bridgePreamble(false))
+	if len(leadingParts) > 0 {
+		b.WriteString(strings.Join(leadingParts, "\n\n"))
+		b.WriteString("\n\n")
 	}
 
-	if toolsActive && !toolsAlreadyDeclared {
-		writeToolInstructionWithChoice(&b, req.Tools, tcMode, tcForced)
-	}
-	if hasJSONResponseFormat(req.ResponseFormat) {
-		writeResponseFormatInstruction(&b, req.ResponseFormat)
-	}
-
-	for i, msg := range messages {
+	for i := leadIdx; i < len(messages); i++ {
+		msg := messages[i]
 		role := strings.TrimSpace(strings.ToLower(msg.Role))
 		if role == "" {
 			role = "user"
 		}
 		content, err := messageContent(msg.Content)
 		if err != nil {
-			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
+			return "", "", false, pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
+		escapedContent := escapeChatMLTokens(content)
 
-		b.WriteString("--- message ")
-		b.WriteString(fmt.Sprintf("%d", i+1))
-		b.WriteString(" role=")
+		b.WriteString("<|im_start|>")
 		b.WriteString(role)
-		if msg.Name != "" {
-			b.WriteString(" name=")
-			b.WriteString(msg.Name)
-		}
-		if msg.ToolCallID != "" {
-			b.WriteString(" tool_call_id=")
-			b.WriteString(msg.ToolCallID)
-		}
-		b.WriteString(" ---\n")
-		if content != "" {
-			b.WriteString(content)
-			if !strings.HasSuffix(content, "\n") {
+		b.WriteByte('\n')
+
+		if role == "tool" {
+			toolName := strings.TrimSpace(msg.Name)
+			if toolName == "" {
+				toolName = toolNameByID[strings.TrimSpace(msg.ToolCallID)]
+			}
+			if toolName == "" {
+				toolName = "tool"
+			}
+			b.WriteString("[Result:")
+			b.WriteString(escapeChatMLTokens(toolName))
+			b.WriteString("]\n")
+			if strings.TrimSpace(escapedContent) == "" {
+				b.WriteString("(completed with no output)\n")
+			} else {
+				fence := fenceForContent(escapedContent)
+				b.WriteString(fence)
+				b.WriteByte('\n')
+				b.WriteString(escapedContent)
+				if !strings.HasSuffix(escapedContent, "\n") {
+					b.WriteByte('\n')
+				}
+				b.WriteString(fence)
+				b.WriteByte('\n')
+			}
+			b.WriteString("[/Result]\n")
+		} else {
+			wroteBody := false
+			if escapedContent != "" {
+				b.WriteString(escapedContent)
+				if !strings.HasSuffix(escapedContent, "\n") {
+					b.WriteByte('\n')
+				}
+				wroteBody = true
+			}
+			if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
+				if wroteBody {
+					b.WriteByte('\n')
+				}
+				b.WriteString(formatAssistantToolCallsAsXML(msg.ToolCalls, toolNameByID))
 				b.WriteByte('\n')
 			}
 		}
-		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
-			b.WriteString("Prior assistant tool calls:\n")
-			b.WriteString(compactJSON(string(msg.ToolCalls)))
-			b.WriteByte('\n')
-		}
+
+		b.WriteString("<|im_end|>\n")
 	}
 
-	if toolsActive {
-		writeToolReminderFooterWithChoice(&b, req.Tools, tcMode, tcForced)
+	return b.String(), suffix, false, nil
+}
+
+func buildChatPromptWithOptions(req chatCompletionRequest, matchedIdx int, toolsAlreadyDeclared bool) (string, error) {
+	transcript, suffix, fastPath, err := buildPromptParts(req, matchedIdx, toolsAlreadyDeclared)
+	if err != nil {
+		return "", err
+	}
+	if fastPath {
+		return transcript, nil
 	}
 
+	var b strings.Builder
+	b.WriteString(transcript)
+	if suffix != "" {
+		b.WriteString("<|im_start|>system\n")
+		b.WriteString(suffix)
+		b.WriteString("\n<|im_end|>\n")
+	}
+	b.WriteString("<|im_start|>assistant\n")
 	return b.String(), nil
 }
 
@@ -197,17 +382,23 @@ func applyPromptBudgetWithStage(req chatCompletionRequest, matchedIdx int, tools
 	}
 
 	if act == "stage" {
+		transcript, suffix, _, err := buildPromptParts(req, matchedIdx, toolsAlreadyDeclared)
+		if err != nil {
+			return "", nil, err
+		}
 		staged := &uploadInput{
 			Name:     "prompt_context.txt",
 			MimeType: "text/plain; charset=utf-8",
-			Data:     []byte(prompt),
+			Data:     []byte(transcript),
 		}
 		var b strings.Builder
-		b.WriteString("The full conversation context, instructions, and user request are attached in prompt_context.txt. Read prompt_context.txt completely and follow all instructions to answer the latest message.\n")
-		tcMode, tcForced := parseToolChoice(req.ToolChoice)
-		if len(req.Tools) > 0 && tcMode != "none" {
-			writeToolReminderFooterWithChoice(&b, req.Tools, tcMode, tcForced)
+		b.WriteString("The full conversation transcript is attached in prompt_context.txt. Read prompt_context.txt completely and respond to the latest user request.\n")
+		if suffix != "" {
+			b.WriteString("<|im_start|>system\n")
+			b.WriteString(suffix)
+			b.WriteString("\n<|im_end|>\n")
 		}
+		b.WriteString("<|im_start|>assistant\n")
 		return b.String(), staged, nil
 	}
 
