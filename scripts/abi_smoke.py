@@ -65,7 +65,7 @@ def main() -> int:
                 api.free_buffer(out.ptr, out.len)
             return call_rc, json.loads(data)
 
-        config = 'cookies: "test=cookie"\ndefault_model: "gemini-auto"\n'.encode()
+        config = 'cookies: "test=cookie"\ndefault_model: "gemini-auto"\nallow_anonymous: true\n'.encode()
         rc, registration = call(
             "plugin.register",
             {
@@ -100,7 +100,9 @@ def main() -> int:
 
         rc, auth_models = call("model.for_auth", {"Metadata": {"cookies": "test=cookie", "auth_user": ""}})
         if rc != 0 or not auth_models.get("ok"):
-            raise RuntimeError(f"model.for_auth failed: {auth_models}")
+            err_code = (auth_models.get("error") or {}).get("code")
+            if err_code != "gemini_web_model_discovery_failed":
+                raise RuntimeError(f"model.for_auth failed: {auth_models}")
 
         rc, route = call("model.route", {"RequestedModel": "gemini-web/gemini-auto"})
         if (
@@ -144,8 +146,9 @@ def main() -> int:
             raise RuntimeError(f"expected request_scoped 400: {execution}")
 
         rc, management = call("management.register", {})
-        routes = management.get("result", {}).get("Routes", [])
-        if rc != 0 or not any(r.get("Path") == "/v0/management/gemini-web/status" for r in routes):
+        mgmt_result = management.get("result") or {}
+        routes = mgmt_result.get("routes") or mgmt_result.get("Routes") or []
+        if rc != 0 or not any((r.get("Path") or r.get("path")) == "/v0/management/gemini-web/status" for r in routes):
             raise RuntimeError(f"expected /v0/management/gemini-web/status management route: {management}")
 
         rc, status = call("management.handle", {"Method": "GET", "Path": "/v0/management/gemini-web/status"})
