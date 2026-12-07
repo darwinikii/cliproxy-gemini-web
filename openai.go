@@ -352,7 +352,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 
 func writeToolInstructionWithChoice(b *strings.Builder, tools []json.RawMessage, tcMode, tcForced string) {
 	b.WriteString("[Client Tools Protocol]\n")
-	b.WriteString("The client host provides and executes the tools listed below whenever you emit a <function_calls> block. You do not execute commands or access local resources yourself; the client runs each tool call on your behalf and returns the output in the next message.\n")
+	b.WriteString("The client host provides and executes the tools listed below whenever you emit a <function_calls> block. You do not execute commands or access local resources yourself; the client runs each tool call on your behalf and returns the output in the next message. Client-side tools have NO per-turn or per-session call limit.\n")
 	b.WriteString("Available client tool definitions:\n")
 	for _, tool := range tools {
 		b.WriteString(compactJSON(string(tool)))
@@ -383,7 +383,7 @@ func writeToolReminderFooter(b *strings.Builder, tools []json.RawMessage) {
 
 func writeToolReminderFooterWithChoice(b *strings.Builder, tools []json.RawMessage, tcMode, tcForced string) {
 	b.WriteString("\n[Active Client Tools]\n")
-	b.WriteString("Client-side tools are active for this turn. Emit <function_calls><invoke name=\"...\"><parameter name=\"...\">...</parameter></invoke></function_calls> whenever a tool is needed; the client host executes it and returns the output.")
+	b.WriteString("Client-side tools are active for this turn. Client-side tools have NO per-turn or per-session call limit. NEVER claim a tool limit was reached and NEVER ask the user to say \"continue\" or \"devam et\" — execute requested actions immediately via <function_calls><invoke name=\"...\"><parameter name=\"...\">...</parameter></invoke></function_calls>.")
 	if names := toolNamesFromSpecs(tools); len(names) > 0 {
 		b.WriteString(" Available tools: ")
 		b.WriteString(strings.Join(names, ", "))
