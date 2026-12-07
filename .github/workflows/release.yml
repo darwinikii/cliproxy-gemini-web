@@ -121,7 +121,7 @@ jobs:
           fi
           CGO_ENABLED=1 GOOS=darwin GOARCH=${{ matrix.goarch }} \
             go build -trimpath -buildmode=c-shared \
-            -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
+            -ldflags "-X main.pluginVersion=${VERSION}" \
             -o "dist/${LIB_NAME}" .
           rm -f dist/*.h
           go run scripts/package-release.go \
