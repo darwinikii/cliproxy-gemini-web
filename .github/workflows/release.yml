@@ -77,52 +77,6 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
-  build-darwin:
-    name: Build darwin (amd64 + arm64)
-    needs: test
-    timeout-minutes: 15
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.23.x"
-          cache: false
-      - name: Build and package darwin/arm64 and darwin/amd64
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          for ARCH in arm64 amd64; do
-            mkdir -p "dist/${ARCH}"
-            LIB_NAME="${PLUGIN_ID}.dylib"
-            ARCHIVE_NAME="${PLUGIN_ID}_${VERSION}_darwin_${ARCH}.zip"
-            if [ "${ARCH}" = "amd64" ]; then
-              export GOAMD64=v1 CGO_CFLAGS="-march=x86-64"
-            else
-              export GOARM64=v8.0 CGO_CFLAGS="-march=armv8-a"
-            fi
-            CGO_ENABLED=1 GOOS=darwin GOARCH=${ARCH} \
-              go build -trimpath -buildmode=c-shared \
-              -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
-              -o "dist/${ARCH}/${LIB_NAME}" .
-            rm -f "dist/${ARCH}"/*.h
-            if [ "$(go env GOARCH)" = "${ARCH}" ]; then
-              python3 scripts/abi_smoke.py "dist/${ARCH}/${LIB_NAME}"
-            fi
-            go run scripts/package-release.go \
-              -library "dist/${ARCH}/${LIB_NAME}" \
-              -archive "dist/${ARCHIVE_NAME}" \
-              -checksum "dist/${ARCHIVE_NAME}.sha256"
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: artifacts-darwin
-          path: |
-            dist/*.zip
-            dist/*.sha256
-          if-no-files-found: error
-
   build-windows:
     name: Build windows/amd64
     needs: test
@@ -162,7 +116,7 @@ jobs:
 
   release:
     name: Release
-    needs: [build-linux, build-darwin, build-windows]
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
