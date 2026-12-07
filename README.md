@@ -98,9 +98,9 @@ plugins:
       # Optional directory to cache rotated cookies and sessions
       cookie_cache_dir: ""
 
-      # Prompt size budget in bytes (0 disables) and action ("trim" or "error")
+      # Prompt size budget in bytes (0 disables) and action ("stage", "trim", or "error")
       max_prompt_bytes: 180000
-      max_prompt_action: "trim"
+      max_prompt_action: "stage"
 
       # SSE keepalive interval during buffered tool-call streams ("0s" disables)
       stream_keepalive_interval: "15s"

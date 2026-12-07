@@ -751,12 +751,9 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		}
 	}
 
-	prompt, err := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, cfg.MaxPromptAction)
+	prompt, staged, err := applyPromptBudgetWithStage(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, cfg.MaxPromptAction)
 	if err != nil {
 		return executorResponse{}, err
-	}
-	if isEmptyRetry {
-		prompt += "\n[Note: The previous attempt for this turn returned an empty response. Please answer the latest message now.]\n"
 	}
 
 	files, err := client.extractImageURLsFromMessages(ctx, chatReq.Messages)
@@ -767,6 +764,24 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	uploadedFiles, err := client.uploadRequestFiles(ctx, files, client.cookieHeader)
 	if err != nil {
 		return executorResponse{}, err
+	}
+
+	if staged != nil {
+		if client.anonymous {
+			if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, "trim"); fbErr == nil {
+				prompt = fallbackPrompt
+			}
+		} else {
+			if stagedUploaded, stageErr := client.uploadRequestFiles(ctx, []uploadInput{*staged}, client.cookieHeader); stageErr == nil {
+				uploadedFiles = append(uploadedFiles, stagedUploaded...)
+			} else if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, "trim"); fbErr == nil {
+				prompt = fallbackPrompt
+			}
+		}
+	}
+
+	if isEmptyRetry {
+		prompt += "\n[Note: The previous attempt for this turn returned an empty response. Please answer the latest message now.]\n"
 	}
 
 	var model geminiModel
@@ -1009,7 +1024,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		}
 	}
 
-	prompt, err := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, cfg.MaxPromptAction)
+	prompt, staged, err := applyPromptBudgetWithStage(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, cfg.MaxPromptAction)
 	if err != nil {
 		pe := asPluginError(err)
 		closeReq := streamCloseRequest{
@@ -1019,9 +1034,6 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		}
 		_, _ = callHost(methodHostStreamClose, closeReq)
 		return
-	}
-	if isEmptyRetry {
-		prompt += "\n[Note: The previous attempt for this turn returned an empty response. Please answer the latest message now.]\n"
 	}
 
 	files, err := client.extractImageURLsFromMessages(ctx, chatReq.Messages)
@@ -1053,6 +1065,24 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		}
 		_, _ = callHost(methodHostStreamClose, closeReq)
 		return
+	}
+
+	if staged != nil {
+		if client.anonymous {
+			if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, "trim"); fbErr == nil {
+				prompt = fallbackPrompt
+			}
+		} else {
+			if stagedUploaded, stageErr := client.uploadRequestFiles(ctx, []uploadInput{*staged}, client.cookieHeader); stageErr == nil {
+				uploadedFiles = append(uploadedFiles, stagedUploaded...)
+			} else if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, "trim"); fbErr == nil {
+				prompt = fallbackPrompt
+			}
+		}
+	}
+
+	if isEmptyRetry {
+		prompt += "\n[Note: The previous attempt for this turn returned an empty response. Please answer the latest message now.]\n"
 	}
 
 	var model geminiModel

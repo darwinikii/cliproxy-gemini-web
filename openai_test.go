@@ -915,6 +915,38 @@ func TestApplyPromptBudget(t *testing.T) {
 	if strings.Contains(trimmed, longMiddle+"1") {
 		t.Errorf("expected oldest middle message to be dropped, got: %q", trimmed)
 	}
+
+	// 3. action="stage" returns prompt_context.txt attachment with full prompt and concise handoff prompt (+ [Active Client Tools] when tools active)
+	reqWithTools := req
+	reqWithTools.Tools = []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"terminal","parameters":{}}}`),
+	}
+	fullWithTools, err := buildChatPrompt(reqWithTools)
+	if err != nil {
+		t.Fatalf("buildChatPrompt with tools error: %v", err)
+	}
+	handoff, staged, err := applyPromptBudgetWithStage(reqWithTools, -1, false, len(fullWithTools)-100, "stage")
+	if err != nil {
+		t.Fatalf("applyPromptBudgetWithStage stage error: %v", err)
+	}
+	if staged == nil {
+		t.Fatal("expected staged uploadInput when action=stage")
+	}
+	if staged.Name != "prompt_context.txt" {
+		t.Errorf("staged.Name = %q, want prompt_context.txt", staged.Name)
+	}
+	if staged.MimeType != "text/plain; charset=utf-8" {
+		t.Errorf("staged.MimeType = %q, want text/plain; charset=utf-8", staged.MimeType)
+	}
+	if string(staged.Data) != fullWithTools {
+		t.Errorf("staged.Data mismatch: got %d bytes, want %d bytes", len(staged.Data), len(fullWithTools))
+	}
+	if !strings.Contains(handoff, "prompt_context.txt") {
+		t.Errorf("expected handoff prompt to reference prompt_context.txt, got: %q", handoff)
+	}
+	if !strings.Contains(handoff, "[Active Client Tools]") || !strings.Contains(handoff, "Available tools: terminal.") {
+		t.Errorf("expected [Active Client Tools] footer in staged handoff prompt, got: %q", handoff)
+	}
 }
 
 func TestToolChoiceAndStopSequences(t *testing.T) {

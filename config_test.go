@@ -33,8 +33,8 @@ func TestParsePluginConfig(t *testing.T) {
 				if cfg.MaxPromptBytes != 180000 {
 					t.Errorf("expected default max_prompt_bytes=180000, got %d", cfg.MaxPromptBytes)
 				}
-				if cfg.MaxPromptAction != "trim" {
-					t.Errorf("expected default max_prompt_action=trim, got %q", cfg.MaxPromptAction)
+				if cfg.MaxPromptAction != "stage" {
+					t.Errorf("expected default max_prompt_action=stage, got %q", cfg.MaxPromptAction)
 				}
 				if cfg.StreamKeepaliveInterval != "15s" {
 					t.Errorf("expected default stream_keepalive_interval=15s, got %q", cfg.StreamKeepaliveInterval)
@@ -192,6 +192,33 @@ error_replies: |
 			name:    "invalid max_prompt_action",
 			yaml:    "max_prompt_action: drop",
 			wantErr: true,
+		},
+		{
+			name: "max_prompt_action upload normalizes to stage",
+			yaml: "max_prompt_action: upload",
+			checkConfig: func(t *testing.T, cfg pluginConfig) {
+				if cfg.MaxPromptAction != "stage" {
+					t.Errorf("expected upload to normalize to stage, got %q", cfg.MaxPromptAction)
+				}
+			},
+		},
+		{
+			name: "max_prompt_action trim",
+			yaml: "max_prompt_action: trim",
+			checkConfig: func(t *testing.T, cfg pluginConfig) {
+				if cfg.MaxPromptAction != "trim" {
+					t.Errorf("expected trim, got %q", cfg.MaxPromptAction)
+				}
+			},
+		},
+		{
+			name: "max_prompt_action stage",
+			yaml: "max_prompt_action: stage",
+			checkConfig: func(t *testing.T, cfg pluginConfig) {
+				if cfg.MaxPromptAction != "stage" {
+					t.Errorf("expected stage, got %q", cfg.MaxPromptAction)
+				}
+			},
 		},
 		{
 			name:    "invalid stream_keepalive_interval too small",

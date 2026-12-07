@@ -174,20 +174,45 @@ func buildChatPromptWithOptions(req chatCompletionRequest, matchedIdx int, tools
 }
 
 func applyPromptBudget(req chatCompletionRequest, matchedIdx int, toolsAlreadyDeclared bool, maxBytes int, action string) (string, error) {
+	prompt, _, err := applyPromptBudgetWithStage(req, matchedIdx, toolsAlreadyDeclared, maxBytes, action)
+	return prompt, err
+}
+
+func applyPromptBudgetWithStage(req chatCompletionRequest, matchedIdx int, toolsAlreadyDeclared bool, maxBytes int, action string) (string, *uploadInput, error) {
 	prompt, err := buildChatPromptWithOptions(req, matchedIdx, toolsAlreadyDeclared)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if maxBytes <= 0 || len(prompt) <= maxBytes {
-		return prompt, nil
+		return prompt, nil, nil
 	}
 
-	if strings.EqualFold(strings.TrimSpace(action), "error") {
-		return "", pError(errorCodeRequestScoped, fmt.Sprintf("prompt size %d bytes exceeds max_prompt_bytes (%d)", len(prompt), maxBytes), http.StatusRequestEntityTooLarge)
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "upload" {
+		act = "stage"
+	}
+
+	if act == "error" {
+		return "", nil, pError(errorCodeRequestScoped, fmt.Sprintf("prompt size %d bytes exceeds max_prompt_bytes (%d)", len(prompt), maxBytes), http.StatusRequestEntityTooLarge)
+	}
+
+	if act == "stage" {
+		staged := &uploadInput{
+			Name:     "prompt_context.txt",
+			MimeType: "text/plain; charset=utf-8",
+			Data:     []byte(prompt),
+		}
+		var b strings.Builder
+		b.WriteString("The full conversation context, instructions, and user request are attached in prompt_context.txt. Read prompt_context.txt completely and follow all instructions to answer the latest message.\n")
+		tcMode, tcForced := parseToolChoice(req.ToolChoice)
+		if len(req.Tools) > 0 && tcMode != "none" {
+			writeToolReminderFooterWithChoice(&b, req.Tools, tcMode, tcForced)
+		}
+		return b.String(), staged, nil
 	}
 
 	if req.ConversationID != "" {
-		return prompt, nil
+		return prompt, nil, nil
 	}
 
 	headEnd := 0
@@ -209,7 +234,7 @@ func applyPromptBudget(req chatCompletionRequest, matchedIdx int, toolsAlreadyDe
 	head := req.Messages[:headEnd]
 	rest := req.Messages[headEnd:]
 	if len(rest) <= 1 {
-		return prompt, nil
+		return prompt, nil, nil
 	}
 
 	maxDrop := len(rest) - 1
@@ -234,7 +259,7 @@ func applyPromptBudget(req chatCompletionRequest, matchedIdx int, toolsAlreadyDe
 		mid := lo + (hi-lo)/2
 		cand, err := buildWithDrop(mid)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if len(cand) <= maxBytes {
 			bestPrompt = cand
@@ -244,9 +269,10 @@ func applyPromptBudget(req chatCompletionRequest, matchedIdx int, toolsAlreadyDe
 		}
 	}
 	if bestPrompt != "" {
-		return bestPrompt, nil
+		return bestPrompt, nil, nil
 	}
-	return buildWithDrop(maxDrop)
+	trimmed, err := buildWithDrop(maxDrop)
+	return trimmed, nil, err
 }
 
 func parseToolChoice(raw any) (mode string, forcedName string) {

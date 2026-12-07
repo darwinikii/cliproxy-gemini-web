@@ -65,7 +65,7 @@ func defaultConfig() pluginConfig {
 		SaveHistory:             true,
 		ErrorReplies:            nil,
 		MaxPromptBytes:          180000,
-		MaxPromptAction:         "trim",
+		MaxPromptAction:         "stage",
 		StreamKeepaliveInterval: "15s",
 		SessionIdleTTL:          "6h",
 		SessionOneshotTTL:       "30m",
@@ -208,8 +208,11 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.MaxPromptBytes = parsed
 		case "max_prompt_action":
 			act := strings.ToLower(strings.TrimSpace(value))
-			if act != "trim" && act != "error" {
-				return pluginConfig{}, fmt.Errorf("line %d: invalid max_prompt_action %q: must be \"trim\" or \"error\"", lineNo+1, value)
+			if act == "upload" {
+				act = "stage"
+			}
+			if act != "stage" && act != "trim" && act != "error" {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid max_prompt_action %q: must be \"stage\", \"trim\", or \"error\"", lineNo+1, value)
 			}
 			cfg.MaxPromptAction = act
 		case "stream_keepalive_interval":
