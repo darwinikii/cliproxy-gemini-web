@@ -150,7 +150,7 @@ func TestBuildChatPromptWithTools(t *testing.T) {
 		t.Fatalf("buildChatPrompt error: %v", err)
 	}
 
-	if !strings.Contains(prompt, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") {
+	if !strings.Contains(prompt, "[Client Tools Protocol]") {
 		t.Error("tool instruction not in output")
 	}
 	if !strings.Contains(prompt, "get_weather") {
@@ -212,7 +212,7 @@ func TestWriteToolInstruction(t *testing.T) {
 	writeToolInstruction(&b, tools)
 
 	output := b.String()
-	if !strings.Contains(output, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") {
+	if !strings.Contains(output, "[Client Tools Protocol]") {
 		t.Error("header missing")
 	}
 	if !strings.Contains(output, "tool1") || !strings.Contains(output, "tool2") {
@@ -622,15 +622,70 @@ func TestBuildChatPromptWithAnchorAndToolFooter(t *testing.T) {
 	}
 
 	latestPos := strings.Index(prompt, "Latest user turn")
-	footerPos := strings.Index(prompt, "[ACTIVE CLIENT TOOLS REMINDER]")
+	footerPos := strings.Index(prompt, "[Active Client Tools]")
 	if footerPos < 0 {
-		t.Fatalf("expected [ACTIVE CLIENT TOOLS REMINDER] footer in prompt, got: %q", prompt)
+		t.Fatalf("expected [Active Client Tools] footer in prompt, got: %q", prompt)
 	}
 	if footerPos <= latestPos {
-		t.Errorf("expected [ACTIVE CLIENT TOOLS REMINDER] (%d) to appear after Latest user turn (%d)", footerPos, latestPos)
+		t.Errorf("expected [Active Client Tools] (%d) to appear after Latest user turn (%d)", footerPos, latestPos)
 	}
 	if !strings.Contains(prompt[footerPos:], "terminal, write_file") {
 		t.Errorf("expected available tool names in footer, got: %q", prompt[footerPos:])
+	}
+}
+
+func TestBuildChatPromptWithOptionsToolsAlreadyDeclared(t *testing.T) {
+	req := chatCompletionRequest{
+		Model:          "gemini-4-neon",
+		ConversationID: "c_dedup|r_dedup|rc_dedup",
+		Messages: []chatMessage{
+			{Role: "user", Content: json.RawMessage(`"First turn"`)},
+			{Role: "assistant", Content: json.RawMessage(`"First reply"`)},
+			{Role: "user", Content: json.RawMessage(`"Follow-up turn"`)},
+		},
+		Tools: []json.RawMessage{
+			json.RawMessage(`{"type":"function","function":{"name":"terminal","description":"Run shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}`),
+			json.RawMessage(`{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}`),
+		},
+	}
+
+	// First declaration (toolsAlreadyDeclared = false): includes full schema + [Client Tools Protocol] + footer
+	fullPrompt, err := buildChatPromptWithOptions(req, 1, false)
+	if err != nil {
+		t.Fatalf("buildChatPromptWithOptions(false) error: %v", err)
+	}
+	if !strings.Contains(fullPrompt, "[Client Tools Protocol]") {
+		t.Errorf("expected [Client Tools Protocol] when toolsAlreadyDeclared=false, got: %q", fullPrompt)
+	}
+	if !strings.Contains(fullPrompt, `"description":"Run shell command"`) {
+		t.Errorf("expected full tool JSON schema when toolsAlreadyDeclared=false, got: %q", fullPrompt)
+	}
+	if !strings.Contains(fullPrompt, "[Active Client Tools]") {
+		t.Errorf("expected [Active Client Tools] footer when toolsAlreadyDeclared=false, got: %q", fullPrompt)
+	}
+
+	// Resumed turn (toolsAlreadyDeclared = true): omits full schema & protocol header, keeps delta + compact footer
+	resumedPrompt, err := buildChatPromptWithOptions(req, 1, true)
+	if err != nil {
+		t.Fatalf("buildChatPromptWithOptions(true) error: %v", err)
+	}
+	if strings.Contains(resumedPrompt, "[Client Tools Protocol]") {
+		t.Errorf("expected [Client Tools Protocol] to be omitted when toolsAlreadyDeclared=true, got: %q", resumedPrompt)
+	}
+	if strings.Contains(resumedPrompt, `"description":"Run shell command"`) {
+		t.Errorf("expected full tool JSON schema to be omitted when toolsAlreadyDeclared=true, got: %q", resumedPrompt)
+	}
+	if strings.Contains(resumedPrompt, "First turn") {
+		t.Errorf("expected earlier history to be sliced off, got: %q", resumedPrompt)
+	}
+	if !strings.Contains(resumedPrompt, "Follow-up turn") {
+		t.Errorf("expected delta message in resumed prompt, got: %q", resumedPrompt)
+	}
+	if !strings.Contains(resumedPrompt, "[Active Client Tools]") {
+		t.Errorf("expected [Active Client Tools] footer in resumed prompt, got: %q", resumedPrompt)
+	}
+	if !strings.Contains(resumedPrompt, "Available tools: terminal, read_file.") {
+		t.Errorf("expected compact tool names in resumed footer, got: %q", resumedPrompt)
 	}
 }
 
@@ -708,7 +763,7 @@ func TestToolChoiceAndStopSequences(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildChatPrompt none: %v", err)
 	}
-	if strings.Contains(promptNone, "[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]") || strings.Contains(promptNone, "[ACTIVE CLIENT TOOLS REMINDER]") {
+	if strings.Contains(promptNone, "[Client Tools Protocol]") || strings.Contains(promptNone, "[Active Client Tools]") {
 		t.Errorf("tool_choice=none should suppress tool instructions, got: %q", promptNone)
 	}
 

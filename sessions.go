@@ -21,18 +21,21 @@ type convSessionEntry struct {
 	CID       string    `json:"cid"`
 	RID       string    `json:"rid"`
 	RCID      string    `json:"rcid"`
+	ToolsHash string    `json:"tools_hash,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type persistedSessionStore struct {
 	Sessions       map[string]convSessionEntry `json:"sessions"`
 	CIDToClientKey map[string]string           `json:"cid_to_client_key"`
+	CIDToToolsHash map[string]string           `json:"cid_to_tools_hash,omitempty"`
 }
 
 var (
 	convSessionMu            sync.Mutex
 	convSessionCache         = make(map[string]convSessionEntry)
 	cidToClientKey           = make(map[string]string)
+	cidToToolsHash           = make(map[string]string)
 	convSessionLoaded        bool
 	sessionCacheFileOverride string
 	sessionCacheDisableDisk  bool
@@ -82,11 +85,21 @@ func ensureSessionsLoadedLocked(now time.Time) {
 		if entry.ClientKey != "" {
 			cidToClientKey[entry.CID] = entry.ClientKey
 		}
+		if entry.ToolsHash != "" {
+			cidToToolsHash[entry.CID] = entry.ToolsHash
+		}
 	}
 	for cid, key := range store.CIDToClientKey {
 		if cid != "" && key != "" {
 			if _, exists := cidToClientKey[cid]; !exists {
 				cidToClientKey[cid] = key
+			}
+		}
+	}
+	for cid, hash := range store.CIDToToolsHash {
+		if cid != "" && hash != "" {
+			if _, exists := cidToToolsHash[cid]; !exists {
+				cidToToolsHash[cid] = hash
 			}
 		}
 	}
@@ -103,6 +116,7 @@ func saveSessionsLocked() {
 	store := persistedSessionStore{
 		Sessions:       convSessionCache,
 		CIDToClientKey: cidToClientKey,
+		CIDToToolsHash: cidToToolsHash,
 	}
 	encoded, err := json.Marshal(store)
 	if err != nil {
@@ -283,12 +297,37 @@ func lookupClientKeyByCID(cid string) (string, bool) {
 	return key, true
 }
 
-func storeAutoSession(clientKey, model string, priorMessages []chatMessage, assistantContent string, toolCalls []openAIToolCall, cid, rid, rcid string) {
+func toolsSpecHash(tools []json.RawMessage) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, t := range tools {
+		h.Write([]byte(compactJSON(string(t))))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func lookupToolsHashByCID(cid string) string {
+	cid = strings.TrimSpace(cid)
+	if cid == "" {
+		return ""
+	}
+	convSessionMu.Lock()
+	ensureSessionsLoadedLocked(time.Now())
+	hash := cidToToolsHash[cid]
+	convSessionMu.Unlock()
+	return hash
+}
+
+func storeAutoSession(clientKey, model string, priorMessages []chatMessage, assistantContent string, toolCalls []openAIToolCall, cid, rid, rcid, toolsHash string) {
 	cid = strings.TrimSpace(cid)
 	if cid == "" {
 		return
 	}
 	clientKey = strings.TrimSpace(clientKey)
+	toolsHash = strings.TrimSpace(toolsHash)
 
 	assistantMsg := chatMessage{Role: "assistant"}
 	if trimmed := strings.TrimSpace(assistantContent); trimmed != "" {
@@ -341,15 +380,24 @@ func storeAutoSession(clientKey, model string, priorMessages []chatMessage, assi
 		CID:       cid,
 		RID:       strings.TrimSpace(rid),
 		RCID:      strings.TrimSpace(rcid),
+		ToolsHash: toolsHash,
 		UpdatedAt: now,
 	}
 	if clientKey != "" {
 		cidToClientKey[cid] = clientKey
 	}
+	if toolsHash != "" {
+		cidToToolsHash[cid] = toolsHash
+	}
 	saveSessionsLocked()
 }
 
-func resolveSessionAffinity(cfg pluginConfig, chatReq *chatCompletionRequest, client *Client, clientKey, sessionModelKey string) (*Client, string, []interface{}, int) {
+func resolveSessionAffinity(cfg pluginConfig, chatReq *chatCompletionRequest, client *Client, clientKey, sessionModelKey string) (*Client, string, []interface{}, int, bool) {
+	reqToolsHash := ""
+	if tcMode, _ := parseToolChoice(chatReq.ToolChoice); len(chatReq.Tools) > 0 && tcMode != "none" {
+		reqToolsHash = toolsSpecHash(chatReq.Tools)
+	}
+
 	// Case B: explicit conversation_id affinity
 	if chatReq.ConversationID != "" {
 		var metadata []interface{}
@@ -357,6 +405,7 @@ func resolveSessionAffinity(cfg pluginConfig, chatReq *chatCompletionRequest, cl
 		if len(parts) >= 3 {
 			metadata = []interface{}{parts[0], parts[1], parts[2]}
 		}
+		toolsAlreadyDeclared := false
 		if len(metadata) > 0 {
 			if cid, _ := metadata[0].(string); cid != "" {
 				if pinnedKey, ok := lookupClientKeyByCID(cid); ok && pinnedKey != clientKey {
@@ -365,26 +414,35 @@ func resolveSessionAffinity(cfg pluginConfig, chatReq *chatCompletionRequest, cl
 						clientKey = pinnedKey
 					}
 				}
+				if reqToolsHash != "" && lookupToolsHashByCID(cid) == reqToolsHash {
+					toolsAlreadyDeclared = true
+				}
 			}
 		}
-		return client, clientKey, metadata, -1
+		return client, clientKey, metadata, -1, toolsAlreadyDeclared
 	}
 
 	// Case A: auto transcript affinity
 	if !cfg.TemporaryChats {
 		if pinnedKey, autoMeta, autoConvID, matchedIdx, ok := lookupAutoSession(sessionModelKey, chatReq.Messages); ok {
+			toolsAlreadyDeclared := false
+			if len(autoMeta) > 0 {
+				if cid, _ := autoMeta[0].(string); cid != "" && reqToolsHash != "" && lookupToolsHashByCID(cid) == reqToolsHash {
+					toolsAlreadyDeclared = true
+				}
+			}
 			if pinnedKey == clientKey {
 				chatReq.ConversationID = autoConvID
-				return client, clientKey, autoMeta, matchedIdx
+				return client, clientKey, autoMeta, matchedIdx, toolsAlreadyDeclared
 			}
 			if pinnedClient, found := getPooledClientByKey(pinnedKey); found && pinnedClient != nil && pinnedClient.IsHealthy() && !isClientRateLimited(pinnedKey) {
 				chatReq.ConversationID = autoConvID
-				return pinnedClient, pinnedKey, autoMeta, matchedIdx
+				return pinnedClient, pinnedKey, autoMeta, matchedIdx, toolsAlreadyDeclared
 			}
 			// Owning account is unavailable or rate-limited; fall back to host-selected
 			// client with full messages[] history so the conversation continues smoothly.
 		}
 	}
 
-	return client, clientKey, nil, -1
+	return client, clientKey, nil, -1, false
 }

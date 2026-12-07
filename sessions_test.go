@@ -10,6 +10,7 @@ func resetConvSessionCache() {
 	convSessionMu.Lock()
 	convSessionCache = make(map[string]convSessionEntry)
 	cidToClientKey = make(map[string]string)
+	cidToToolsHash = make(map[string]string)
 	convSessionLoaded = true
 	sessionCacheFileOverride = ""
 	sessionCacheDisableDisk = true
@@ -26,7 +27,7 @@ func TestAutoSessionMultiTurnText(t *testing.T) {
 	turn1Messages := []chatMessage{
 		{Role: "user", Content: json.RawMessage(`"Hello, remember the secret word: mango."`)},
 	}
-	storeAutoSession(clientKey, model, turn1Messages, "Got it! I will remember mango.", nil, "c_abc123", "r_def456", "rc_ghi789")
+	storeAutoSession(clientKey, model, turn1Messages, "Got it! I will remember mango.", nil, "c_abc123", "r_def456", "rc_ghi789", "")
 
 	// Turn 2: client sends full transcript without conversation_id
 	turn2Messages := []chatMessage{
@@ -74,7 +75,7 @@ func TestAutoSessionToolCallLoop(t *testing.T) {
 			},
 		},
 	}
-	storeAutoSession(clientKey, model, turn1Messages, "", toolCalls, "c_tool1", "r_tool2", "rc_tool3")
+	storeAutoSession(clientKey, model, turn1Messages, "", toolCalls, "c_tool1", "r_tool2", "rc_tool3", "")
 
 	// Turn 2: OpenAI client sends assistant message with content: null, pretty-printed tool_calls, and role: "tool" result
 	turn2Messages := []chatMessage{
@@ -117,7 +118,7 @@ func TestAutoSessionCrossAccountAffinity(t *testing.T) {
 	turn1 := []chatMessage{
 		{Role: "user", Content: json.RawMessage(`"Hi from Hermes"`)},
 	}
-	storeAutoSession("cookie:account-a", model, turn1, "Hello!", nil, "c_acctA", "r_1", "rc_1")
+	storeAutoSession("cookie:account-a", model, turn1, "Hello!", nil, "c_acctA", "r_1", "rc_1", "")
 
 	// Turn 2 of the same chat arrives (even if round-robin picked account-b):
 	// lookupAutoSession should return pinnedKey == "cookie:account-a".
@@ -155,7 +156,7 @@ func TestLookupClientKeyByCID(t *testing.T) {
 	turn1 := []chatMessage{
 		{Role: "user", Content: json.RawMessage(`"Ping"`)},
 	}
-	storeAutoSession("cookie:account-owner", "gemini-4-neon", turn1, "Pong", nil, "c_explicit99", "r_99", "rc_99")
+	storeAutoSession("cookie:account-owner", "gemini-4-neon", turn1, "Pong", nil, "c_explicit99", "r_99", "rc_99", "")
 
 	gotKey, ok := lookupClientKeyByCID("c_explicit99")
 	if !ok {
@@ -190,7 +191,7 @@ func TestAutoSessionHermesToolCallCanonicalization(t *testing.T) {
 			},
 		},
 	}
-	storeAutoSession(clientKey, model, turn1Messages, "", toolCalls, "c_hermes1", "r_hermes2", "rc_hermes3")
+	storeAutoSession(clientKey, model, turn1Messages, "", toolCalls, "c_hermes1", "r_hermes2", "rc_hermes3", "")
 
 	// Turn 2: Hermes (Python json.dumps(sort_keys=True, ensure_ascii=True)) omits index,
 	// sorts nested object keys alphabetically, and escapes non-ASCII UTF-8 as \u015f.
@@ -233,6 +234,7 @@ func TestAutoSessionPersistenceAcrossRestart(t *testing.T) {
 	convSessionMu.Lock()
 	convSessionCache = make(map[string]convSessionEntry)
 	cidToClientKey = make(map[string]string)
+	cidToToolsHash = make(map[string]string)
 	convSessionLoaded = true
 	sessionCacheDisableDisk = false
 	sessionCacheFileOverride = cacheFile
@@ -242,12 +244,13 @@ func TestAutoSessionPersistenceAcrossRestart(t *testing.T) {
 	turn1 := []chatMessage{
 		{Role: "user", Content: json.RawMessage(`"Persist this chat"`)},
 	}
-	storeAutoSession("cookie:account-persist", "gemini-4-neon", turn1, "Persisted!", nil, "c_persist1", "r_persist2", "rc_persist3")
+	storeAutoSession("cookie:account-persist", "gemini-4-neon", turn1, "Persisted!", nil, "c_persist1", "r_persist2", "rc_persist3", "hash_persist_1")
 
 	// Simulate plugin restart by wiping in-memory maps and clearing convSessionLoaded
 	convSessionMu.Lock()
 	convSessionCache = make(map[string]convSessionEntry)
 	cidToClientKey = make(map[string]string)
+	cidToToolsHash = make(map[string]string)
 	convSessionLoaded = false
 	convSessionMu.Unlock()
 
@@ -272,6 +275,9 @@ func TestAutoSessionPersistenceAcrossRestart(t *testing.T) {
 	if gotKey, ok := lookupClientKeyByCID("c_persist1"); !ok || gotKey != "cookie:account-persist" {
 		t.Errorf("lookupClientKeyByCID after restart = (%q, %v), want (cookie:account-persist, true)", gotKey, ok)
 	}
+	if gotHash := lookupToolsHashByCID("c_persist1"); gotHash != "hash_persist_1" {
+		t.Errorf("lookupToolsHashByCID after restart = %q, want %q", gotHash, "hash_persist_1")
+	}
 }
 
 func TestAutoSessionBackwardScanAcrossCancelledTurn(t *testing.T) {
@@ -284,7 +290,7 @@ func TestAutoSessionBackwardScanAcrossCancelledTurn(t *testing.T) {
 	turn1 := []chatMessage{
 		{Role: "user", Content: json.RawMessage(`"Start task"`)},
 	}
-	storeAutoSession(clientKey, model, turn1, "Task started.", nil, "c_keep", "r_keep", "rc_keep")
+	storeAutoSession(clientKey, model, turn1, "Task started.", nil, "c_keep", "r_keep", "rc_keep", "")
 
 	// Turn 2 is cancelled mid-flight; client appends an empty assistant placeholder before Turn 3
 	turn3 := []chatMessage{
@@ -331,7 +337,7 @@ func TestAutoSessionToolCallEmptyStoredContentMatch(t *testing.T) {
 		},
 	}
 	// Streaming mode stores "" content when emitting tool_calls
-	storeAutoSession(clientKey, model, turn1, "", toolCalls, "c_stream_tc", "r_tc", "rc_tc")
+	storeAutoSession(clientKey, model, turn1, "", toolCalls, "c_stream_tc", "r_tc", "rc_tc", "")
 
 	turn2 := []chatMessage{
 		{Role: "user", Content: json.RawMessage(`"Run ls"`)},
@@ -360,5 +366,87 @@ func TestAutoSessionToolCallEmptyStoredContentMatch(t *testing.T) {
 	}
 	if convID != "c_stream_tc|r_tc|rc_tc" {
 		t.Errorf("convID = %q, want %q", convID, "c_stream_tc|r_tc|rc_tc")
+	}
+}
+
+func TestResolveSessionAffinityToolsAlreadyDeclared(t *testing.T) {
+	resetConvSessionCache()
+
+	clientKey := "cookie:account-tools-hash"
+	model := "gemini-4-neon"
+	cfg := pluginConfig{TemporaryChats: false}
+
+	toolsV1 := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"terminal","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}`),
+	}
+	toolsV1Reformatted := []json.RawMessage{
+		json.RawMessage(`{ "type": "function", "function": { "name": "terminal", "parameters": { "type": "object", "properties": { "command": { "type": "string" } } } } }`),
+	}
+	toolsV2 := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"terminal","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}`),
+	}
+
+	turn1 := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"Check disk usage"`)},
+	}
+	storeAutoSession(clientKey, model, turn1, "Sure.", nil, "c_tools1", "r_1", "rc_1", toolsSpecHash(toolsV1))
+
+	// Same tools (even with different JSON whitespace) via auto transcript affinity -> toolsAlreadyDeclared = true
+	reqSame := chatCompletionRequest{
+		Model: model,
+		Messages: []chatMessage{
+			{Role: "user", Content: json.RawMessage(`"Check disk usage"`)},
+			{Role: "assistant", Content: json.RawMessage(`"Sure."`)},
+			{Role: "user", Content: json.RawMessage(`"Now check memory"`)},
+		},
+		Tools: toolsV1Reformatted,
+	}
+	_, _, meta, matchedIdx, alreadyDeclared := resolveSessionAffinity(cfg, &reqSame, nil, clientKey, model)
+	if len(meta) != 3 || matchedIdx != 1 {
+		t.Fatalf("expected auto affinity match, got meta=%v matchedIdx=%d", meta, matchedIdx)
+	}
+	if !alreadyDeclared {
+		t.Error("expected toolsAlreadyDeclared=true for identical tool schema in resumed session")
+	}
+
+	// Same tools via explicit ConversationID -> toolsAlreadyDeclared = true
+	reqExplicit := chatCompletionRequest{
+		Model:          model,
+		ConversationID: "c_tools1|r_1|rc_1",
+		Messages:       []chatMessage{{Role: "user", Content: json.RawMessage(`"Next step"`)}},
+		Tools:          toolsV1,
+	}
+	_, _, _, _, alreadyDeclaredExplicit := resolveSessionAffinity(cfg, &reqExplicit, nil, clientKey, model)
+	if !alreadyDeclaredExplicit {
+		t.Error("expected toolsAlreadyDeclared=true for explicit conversation_id with matching tools hash")
+	}
+
+	// Modified tool list -> toolsAlreadyDeclared = false (so updated schemas are sent)
+	reqChanged := chatCompletionRequest{
+		Model: model,
+		Messages: []chatMessage{
+			{Role: "user", Content: json.RawMessage(`"Check disk usage"`)},
+			{Role: "assistant", Content: json.RawMessage(`"Sure."`)},
+			{Role: "user", Content: json.RawMessage(`"Now read file"`)},
+		},
+		Tools: toolsV2,
+	}
+	_, _, _, _, alreadyDeclaredChanged := resolveSessionAffinity(cfg, &reqChanged, nil, clientKey, model)
+	if alreadyDeclaredChanged {
+		t.Error("expected toolsAlreadyDeclared=false when tools list changes")
+	}
+
+	// tool_choice = "none" -> toolsAlreadyDeclared = false
+	reqNone := chatCompletionRequest{
+		Model:          model,
+		ConversationID: "c_tools1|r_1|rc_1",
+		Messages:       []chatMessage{{Role: "user", Content: json.RawMessage(`"Just chat"`)}},
+		Tools:          toolsV1,
+		ToolChoice:     "none",
+	}
+	_, _, _, _, alreadyDeclaredNone := resolveSessionAffinity(cfg, &reqNone, nil, clientKey, model)
+	if alreadyDeclaredNone {
+		t.Error("expected toolsAlreadyDeclared=false when tool_choice is none")
 	}
 }
