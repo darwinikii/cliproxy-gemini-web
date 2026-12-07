@@ -88,8 +88,8 @@ def main() -> int:
         if fields["reasoning_effort"]["Type"] != "enum" or fields["reasoning_effort"]["EnumValues"] != ["low", "medium", "high"]:
             raise RuntimeError(f"unexpected config field metadata: {fields}")
 
-        if result["capabilities"].get("model_router"):
-            raise RuntimeError("model_router must stay off: models are registered per gemini-web auth")
+        if not result["capabilities"].get("model_router"):
+            raise RuntimeError("model_router must be enabled")
 
         rc, model_response = call("model.register", {})
         if rc != 0 or not model_response.get("ok"):
@@ -103,8 +103,14 @@ def main() -> int:
             raise RuntimeError(f"model.for_auth failed: {auth_models}")
 
         rc, route = call("model.route", {"RequestedModel": "gemini-web/gemini-auto"})
-        if rc != 0 or route["result"]["Handled"]:
-            raise RuntimeError(f"model.route must not handle under oauth scope: {route}")
+        if (
+            rc != 0
+            or not route.get("ok")
+            or not route["result"].get("Handled")
+            or route["result"].get("TargetKind") != "self"
+            or route["result"].get("TargetModel") != "gemini-auto"
+        ):
+            raise RuntimeError(f"model.route must handle gemini-web/gemini-auto with TargetKind=self: {route}")
 
         chat_request = {
             "model": "gemini-auto",
