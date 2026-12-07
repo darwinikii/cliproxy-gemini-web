@@ -13,7 +13,8 @@ import (
 
 const (
 	convSessionMaxEntries = 512
-	convSessionTTL        = 6 * time.Hour
+	convSessionIdleTTL    = 6 * time.Hour
+	convSessionOneshotTTL = 30 * time.Minute
 )
 
 type convSessionEntry struct {
@@ -22,6 +23,7 @@ type convSessionEntry struct {
 	RID       string    `json:"rid"`
 	RCID      string    `json:"rcid"`
 	ToolsHash string    `json:"tools_hash,omitempty"`
+	HasTools  bool      `json:"has_tools,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -34,12 +36,92 @@ type persistedSessionStore struct {
 var (
 	convSessionMu            sync.Mutex
 	convSessionCache         = make(map[string]convSessionEntry)
+	emptyRetryCache          = make(map[string]convSessionEntry)
 	cidToClientKey           = make(map[string]string)
 	cidToToolsHash           = make(map[string]string)
 	convSessionLoaded        bool
 	sessionCacheFileOverride string
 	sessionCacheDisableDisk  bool
 )
+
+func parseSessionDuration(raw string, fallback time.Duration) time.Duration {
+	if raw = strings.TrimSpace(raw); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
+
+func entryTTL(entry convSessionEntry, cfg pluginConfig) time.Duration {
+	if entry.HasTools {
+		return parseSessionDuration(cfg.SessionIdleTTL, convSessionIdleTTL)
+	}
+	return parseSessionDuration(cfg.SessionOneshotTTL, convSessionOneshotTTL)
+}
+
+func sessionMaxEntries(cfg pluginConfig) int {
+	if cfg.SessionCacheSize >= 16 {
+		return cfg.SessionCacheSize
+	}
+	return convSessionMaxEntries
+}
+
+func evictSessionCacheLocked(now time.Time, cfg pluginConfig, targetMax int) bool {
+	changed := false
+	for k, v := range convSessionCache {
+		if now.Sub(v.UpdatedAt) > entryTTL(v, cfg) {
+			delete(convSessionCache, k)
+			changed = true
+		}
+	}
+	emptyTTL := parseSessionDuration(cfg.SessionIdleTTL, convSessionIdleTTL)
+	for k, v := range emptyRetryCache {
+		if now.Sub(v.UpdatedAt) > emptyTTL {
+			delete(emptyRetryCache, k)
+		}
+	}
+	for len(convSessionCache) > targetMax {
+		var oldestOneshotKey string
+		var oldestOneshotTime time.Time
+		var oldestAgentKey string
+		var oldestAgentTime time.Time
+		for k, v := range convSessionCache {
+			if !v.HasTools {
+				if oldestOneshotKey == "" || v.UpdatedAt.Before(oldestOneshotTime) {
+					oldestOneshotKey = k
+					oldestOneshotTime = v.UpdatedAt
+				}
+			} else {
+				if oldestAgentKey == "" || v.UpdatedAt.Before(oldestAgentTime) {
+					oldestAgentKey = k
+					oldestAgentTime = v.UpdatedAt
+				}
+			}
+		}
+		evictKey := oldestOneshotKey
+		if evictKey == "" {
+			evictKey = oldestAgentKey
+		}
+		if evictKey == "" {
+			break
+		}
+		delete(convSessionCache, evictKey)
+		changed = true
+	}
+	return changed
+}
+
+func enforceSessionCacheLimit(cfg pluginConfig) {
+	convSessionMu.Lock()
+	defer convSessionMu.Unlock()
+	if !convSessionLoaded {
+		return
+	}
+	if evictSessionCacheLocked(time.Now(), cfg, sessionMaxEntries(cfg)) {
+		saveSessionsLocked()
+	}
+}
 
 func resolveSessionCachePath() string {
 	if sessionCacheDisableDisk {
@@ -77,8 +159,12 @@ func ensureSessionsLoadedLocked(now time.Time) {
 	if err := json.Unmarshal(data, &store); err != nil {
 		return
 	}
+	cfg := currentConfig()
 	for fp, entry := range store.Sessions {
-		if entry.CID == "" || now.Sub(entry.UpdatedAt) > convSessionTTL {
+		if !entry.HasTools && entry.ToolsHash != "" {
+			entry.HasTools = true
+		}
+		if entry.CID == "" || now.Sub(entry.UpdatedAt) > entryTTL(entry, cfg) {
 			continue
 		}
 		convSessionCache[fp] = entry
@@ -258,6 +344,7 @@ func lookupAutoSession(model string, messages []chatMessage) (pinnedClientKey st
 	ensureSessionsLoadedLocked(now)
 	convSessionMu.Unlock()
 
+	cfg := currentConfig()
 	checked := 0
 	for i := len(messages) - 2; i >= 0 && checked < maxAssistantLookback; i-- {
 		if !strings.EqualFold(strings.TrimSpace(messages[i].Role), "assistant") {
@@ -268,7 +355,7 @@ func lookupAutoSession(model string, messages []chatMessage) (pinnedClientKey st
 
 		convSessionMu.Lock()
 		entry, found := convSessionCache[fp]
-		if found && now.Sub(entry.UpdatedAt) > convSessionTTL {
+		if found && now.Sub(entry.UpdatedAt) > entryTTL(entry, cfg) {
 			delete(convSessionCache, fp)
 			found = false
 		}
@@ -347,32 +434,16 @@ func storeAutoSession(clientKey, model string, priorMessages []chatMessage, assi
 
 	fp := transcriptFingerprint(model, all)
 	now := time.Now()
+	cfg := currentConfig()
+	maxEntries := sessionMaxEntries(cfg)
 
 	convSessionMu.Lock()
 	defer convSessionMu.Unlock()
 
 	ensureSessionsLoadedLocked(now)
 
-	if len(convSessionCache) >= convSessionMaxEntries {
-		for k, v := range convSessionCache {
-			if now.Sub(v.UpdatedAt) > convSessionTTL {
-				delete(convSessionCache, k)
-			}
-		}
-	}
-	for len(convSessionCache) >= convSessionMaxEntries {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, v := range convSessionCache {
-			if oldestKey == "" || v.UpdatedAt.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.UpdatedAt
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(convSessionCache, oldestKey)
+	if len(convSessionCache) >= maxEntries {
+		evictSessionCacheLocked(now, cfg, maxEntries-1)
 	}
 
 	convSessionCache[fp] = convSessionEntry{
@@ -381,6 +452,7 @@ func storeAutoSession(clientKey, model string, priorMessages []chatMessage, assi
 		RID:       strings.TrimSpace(rid),
 		RCID:      strings.TrimSpace(rcid),
 		ToolsHash: toolsHash,
+		HasTools:  toolsHash != "",
 		UpdatedAt: now,
 	}
 	if clientKey != "" {
@@ -392,10 +464,90 @@ func storeAutoSession(clientKey, model string, priorMessages []chatMessage, assi
 	saveSessionsLocked()
 }
 
-func resolveSessionAffinity(cfg pluginConfig, chatReq *chatCompletionRequest, client *Client, clientKey, sessionModelKey string) (*Client, string, []interface{}, int, bool) {
+func storeEmptyRetrySession(clientKey, model string, submittedMessages []chatMessage, cid, rid, rcid, toolsHash string) {
+	cid = strings.TrimSpace(cid)
+	if cid == "" || len(submittedMessages) == 0 {
+		return
+	}
+	clientKey = strings.TrimSpace(clientKey)
+	toolsHash = strings.TrimSpace(toolsHash)
+	fp := transcriptFingerprint(model, submittedMessages)
+	now := time.Now()
+
+	convSessionMu.Lock()
+	defer convSessionMu.Unlock()
+
+	ensureSessionsLoadedLocked(now)
+	emptyRetryCache[fp] = convSessionEntry{
+		ClientKey: clientKey,
+		CID:       cid,
+		RID:       strings.TrimSpace(rid),
+		RCID:      strings.TrimSpace(rcid),
+		ToolsHash: toolsHash,
+		HasTools:  toolsHash != "",
+		UpdatedAt: now,
+	}
+	if clientKey != "" {
+		cidToClientKey[cid] = clientKey
+	}
+	if toolsHash != "" {
+		cidToToolsHash[cid] = toolsHash
+	}
+}
+
+func resolveSessionAffinity(cfg pluginConfig, chatReq *chatCompletionRequest, client *Client, clientKey, sessionModelKey string) (*Client, string, []interface{}, int, bool, bool) {
 	reqToolsHash := ""
 	if tcMode, _ := parseToolChoice(chatReq.ToolChoice); len(chatReq.Tools) > 0 && tcMode != "none" {
 		reqToolsHash = toolsSpecHash(chatReq.Tools)
+	}
+
+	// Empty-response one-shot session recovery (exact submitted transcript match)
+	if !cfg.TemporaryChats && chatReq.ConversationID == "" && len(chatReq.Messages) > 0 {
+		fp := transcriptFingerprint(sessionModelKey, chatReq.Messages)
+		now := time.Now()
+		emptyTTL := parseSessionDuration(cfg.SessionIdleTTL, convSessionIdleTTL)
+
+		convSessionMu.Lock()
+		ensureSessionsLoadedLocked(now)
+		entry, found := emptyRetryCache[fp]
+		if found && now.Sub(entry.UpdatedAt) > emptyTTL {
+			delete(emptyRetryCache, fp)
+			found = false
+		}
+		convSessionMu.Unlock()
+
+		if found && entry.CID != "" {
+			var selectedClient *Client
+			var selectedKey string
+			usable := false
+			if entry.ClientKey == clientKey {
+				selectedClient = client
+				selectedKey = clientKey
+				usable = true
+			} else if entry.ClientKey != "" {
+				if pinnedClient, ok := getPooledClientByKey(entry.ClientKey); ok && pinnedClient != nil && pinnedClient.IsHealthy() && !isClientRateLimited(entry.ClientKey) {
+					selectedClient = pinnedClient
+					selectedKey = entry.ClientKey
+					usable = true
+				}
+			}
+			if usable {
+				convSessionMu.Lock()
+				delete(emptyRetryCache, fp)
+				convSessionMu.Unlock()
+
+				chatReq.ConversationID = formatConversationID(entry.CID, entry.RID, entry.RCID)
+				lastAssistantIdx := -1
+				for i := len(chatReq.Messages) - 1; i >= 0; i-- {
+					if strings.EqualFold(strings.TrimSpace(chatReq.Messages[i].Role), "assistant") {
+						lastAssistantIdx = i
+						break
+					}
+				}
+				toolsAlreadyDeclared := reqToolsHash != "" && (entry.ToolsHash == reqToolsHash || lookupToolsHashByCID(entry.CID) == reqToolsHash)
+				return selectedClient, selectedKey, []interface{}{entry.CID, entry.RID, entry.RCID}, lastAssistantIdx, toolsAlreadyDeclared, true
+			}
+		}
 	}
 
 	// Case B: explicit conversation_id affinity
@@ -419,7 +571,7 @@ func resolveSessionAffinity(cfg pluginConfig, chatReq *chatCompletionRequest, cl
 				}
 			}
 		}
-		return client, clientKey, metadata, -1, toolsAlreadyDeclared
+		return client, clientKey, metadata, -1, toolsAlreadyDeclared, false
 	}
 
 	// Case A: auto transcript affinity
@@ -433,16 +585,16 @@ func resolveSessionAffinity(cfg pluginConfig, chatReq *chatCompletionRequest, cl
 			}
 			if pinnedKey == clientKey {
 				chatReq.ConversationID = autoConvID
-				return client, clientKey, autoMeta, matchedIdx, toolsAlreadyDeclared
+				return client, clientKey, autoMeta, matchedIdx, toolsAlreadyDeclared, false
 			}
 			if pinnedClient, found := getPooledClientByKey(pinnedKey); found && pinnedClient != nil && pinnedClient.IsHealthy() && !isClientRateLimited(pinnedKey) {
 				chatReq.ConversationID = autoConvID
-				return pinnedClient, pinnedKey, autoMeta, matchedIdx, toolsAlreadyDeclared
+				return pinnedClient, pinnedKey, autoMeta, matchedIdx, toolsAlreadyDeclared, false
 			}
 			// Owning account is unavailable or rate-limited; fall back to host-selected
 			// client with full messages[] history so the conversation continues smoothly.
 		}
 	}
 
-	return client, clientKey, nil, -1, false
+	return client, clientKey, nil, -1, false, false
 }

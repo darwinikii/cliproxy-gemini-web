@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -156,8 +157,8 @@ func TestBuildChatPromptWithTools(t *testing.T) {
 	if !strings.Contains(prompt, "get_weather") {
 		t.Error("tool name not in output")
 	}
-	if !strings.Contains(prompt, "[Call:tool_name]") || !strings.Contains(prompt, "[Arg:param_name]") {
-		t.Error("tag tool-call format not in output")
+	if !strings.Contains(prompt, "<function_calls>") || !strings.Contains(prompt, `<invoke name="tool_name">`) || !strings.Contains(prompt, `<parameter name="param_name">`) {
+		t.Error("function_calls XML tool-call format not in output")
 	}
 }
 
@@ -218,8 +219,8 @@ func TestWriteToolInstruction(t *testing.T) {
 	if !strings.Contains(output, "tool1") || !strings.Contains(output, "tool2") {
 		t.Error("tool names missing")
 	}
-	if !strings.Contains(output, "[Call:tool_name]") || !strings.Contains(output, "[Arg:param_name]") {
-		t.Error("tag tool-call format missing")
+	if !strings.Contains(output, "<function_calls>") || !strings.Contains(output, `<invoke name="tool_name">`) || !strings.Contains(output, `<parameter name="param_name">`) {
+		t.Error("function_calls XML tool-call format missing")
 	}
 }
 
@@ -744,6 +745,175 @@ func TestParseTagToolCallsAndSchema(t *testing.T) {
 	}
 	if calls2[1].Function.Arguments != `{"path":"go.mod"}` {
 		t.Errorf("calls2[1].Arguments = %q", calls2[1].Function.Arguments)
+	}
+}
+
+func TestParseFunctionCallsXML(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"execute_code","parameters":{"type":"object","properties":{"code":{"type":"string"},"timeout":{"type":"integer"},"dry_run":{"type":"boolean"},"tags":{"type":"array"},"meta":{"type":"object"},"note":{"type":["string","null"]}}}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":true}}}`),
+	}
+
+	// 1. Verbatim backslashes, regexes (\s, \d+), multiline Python code, single-quoted attr, and multiple invokes
+	pyCode := "import re\nPAT = re.compile(r'^\\s+\\d+\"quoted\"')\nprint(PAT)"
+	resp := "Let me run this.\n<function_calls>\n" +
+		"<invoke name=\"execute_code\">\n" +
+		"<parameter name=\"code\">\n" + pyCode + "\n</parameter>\n" +
+		"<parameter name='timeout'>30</parameter>\n" +
+		"<parameter name=\"dry_run\">\ntrue\n</parameter>\n" +
+		"<parameter name=\"tags\">[\"a\", \"b\"]</parameter>\n" +
+		"<parameter name=\"meta\">{\"k\": 1}</parameter>\n" +
+		"<parameter name=\"note\">plain text</parameter>\n" +
+		"</invoke>\n" +
+		"<invoke name=\"READ_FILE\">\n" +
+		"<parameter name=\"path\">README.md</parameter>\n" +
+		"<parameter name=\"extra_ok\">allowed because additionalProperties is true</parameter>\n" +
+		"</invoke>\n" +
+		"</function_calls>\nDone."
+
+	calls, clean, ok := parseToolCallsWithSchema(resp, tools)
+	if !ok || len(calls) != 2 {
+		t.Fatalf("expected 2 XML tool calls, ok=%v len=%d", ok, len(calls))
+	}
+	if calls[0].Function.Name != "execute_code" {
+		t.Errorf("calls[0].Name = %q, want execute_code", calls[0].Function.Name)
+	}
+	if calls[1].Function.Name != "read_file" {
+		t.Errorf("calls[1].Name = %q, want snapped exact name read_file", calls[1].Function.Name)
+	}
+	if clean != "Let me run this.\n\nDone." {
+		t.Errorf("clean = %q, want %q", clean, "Let me run this.\n\nDone.")
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("invalid arguments JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	if args["code"] != pyCode {
+		t.Errorf("code mismatch:\ngot:  %q\nwant: %q", args["code"], pyCode)
+	}
+	if args["timeout"] != float64(30) {
+		t.Errorf("timeout = %#v, want 30", args["timeout"])
+	}
+	if args["dry_run"] != true {
+		t.Errorf("dry_run = %#v, want true", args["dry_run"])
+	}
+	if tags, ok := args["tags"].([]any); !ok || len(tags) != 2 {
+		t.Errorf("tags = %#v, want [a b]", args["tags"])
+	}
+	if meta, ok := args["meta"].(map[string]any); !ok || meta["k"] != float64(1) {
+		t.Errorf("meta = %#v, want {k:1}", args["meta"])
+	}
+
+	// 2. Strip at most ONE leading and ONE trailing newline (preserve intentional blank lines)
+	respNewlines := "<function_calls><invoke name=\"execute_code\"><parameter name=\"code\">\n\nline1\n\n</parameter></invoke></function_calls>"
+	callsNL, _, okNL := parseToolCallsWithSchema(respNewlines, tools)
+	if !okNL || len(callsNL) != 1 {
+		t.Fatalf("expected 1 call for edge-newline test, ok=%v", okNL)
+	}
+	var argsNL map[string]string
+	_ = json.Unmarshal([]byte(callsNL[0].Function.Arguments), &argsNL)
+	if argsNL["code"] != "\nline1\n" {
+		t.Errorf("code = %q, want %q (only one edge newline stripped)", argsNL["code"], "\nline1\n")
+	}
+
+	// 3. Rejections: duplicate parameter, undeclared parameter, unknown tool, invalid strict types
+	rejectCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "duplicate parameter",
+			body: `<function_calls><invoke name="execute_code"><parameter name="code">a</parameter><parameter name="code">b</parameter></invoke></function_calls>`,
+		},
+		{
+			name: "undeclared parameter when additionalProperties not true",
+			body: `<function_calls><invoke name="execute_code"><parameter name="code">a</parameter><parameter name="unknown_param">x</parameter></invoke></function_calls>`,
+		},
+		{
+			name: "unknown tool name",
+			body: `<function_calls><invoke name="nonexistent_tool"><parameter name="x">1</parameter></invoke></function_calls>`,
+		},
+		{
+			name: "invalid object JSON",
+			body: `<function_calls><invoke name="execute_code"><parameter name="meta">not-json</parameter></invoke></function_calls>`,
+		},
+		{
+			name: "array passed to strict object",
+			body: `<function_calls><invoke name="execute_code"><parameter name="meta">[1,2]</parameter></invoke></function_calls>`,
+		},
+		{
+			name: "object passed to strict array",
+			body: `<function_calls><invoke name="execute_code"><parameter name="tags">{"a":1}</parameter></invoke></function_calls>`,
+		},
+		{
+			name: "string passed to strict integer",
+			body: `<function_calls><invoke name="execute_code"><parameter name="timeout">"30"</parameter></invoke></function_calls>`,
+		},
+		{
+			name: "unclosed function_calls with legacy Call tag inside must NOT fall back",
+			body: "<function_calls><invoke name=\"execute_code\">\n[Call:execute_code]\n[Arg:code]\n```\nhi\n```\n[/Arg]\n[/Call]",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotCalls, gotClean, gotOK := parseToolCallsWithSchema(tc.body, tools)
+			if gotOK || len(gotCalls) != 0 {
+				t.Errorf("expected rejection, got ok=%v calls=%v", gotOK, gotCalls)
+			}
+			if gotClean != tc.body {
+				t.Errorf("expected full reply left untouched as plain text, got %q", gotClean)
+			}
+		})
+	}
+}
+
+func TestApplyPromptBudget(t *testing.T) {
+	longMiddle := strings.Repeat("middle-content-", 30)
+	req := chatCompletionRequest{
+		Model: "gemini-4-neon",
+		Messages: []chatMessage{
+			{Role: "system", Content: json.RawMessage(`"SYS_KEEP"`)},
+			{Role: "user", Content: json.RawMessage(`"FIRST_USER_KEEP"`)},
+			{Role: "assistant", Content: json.RawMessage(`"` + longMiddle + `1"`)},
+			{Role: "user", Content: json.RawMessage(`"` + longMiddle + `2"`)},
+			{Role: "assistant", Content: json.RawMessage(`"` + longMiddle + `3"`)},
+			{Role: "user", Content: json.RawMessage(`"LATEST_USER_KEEP"`)},
+		},
+	}
+
+	fullPrompt, err := buildChatPrompt(req)
+	if err != nil {
+		t.Fatalf("buildChatPrompt error: %v", err)
+	}
+
+	// 1. action="error" returns HTTP 413
+	_, errTooLarge := applyPromptBudget(req, -1, false, len(fullPrompt)-100, "error")
+	if errTooLarge == nil {
+		t.Fatal("expected error when max_prompt_action=error")
+	}
+	pe := asPluginError(errTooLarge)
+	if pe.HTTPStatus != http.StatusRequestEntityTooLarge {
+		t.Errorf("HTTPStatus = %d, want %d", pe.HTTPStatus, http.StatusRequestEntityTooLarge)
+	}
+
+	// 2. action="trim" preserves system + first user + latest user and inserts trim marker
+	targetBudget := len(fullPrompt) - len(longMiddle)*2
+	trimmed, err := applyPromptBudget(req, -1, false, targetBudget, "trim")
+	if err != nil {
+		t.Fatalf("applyPromptBudget trim error: %v", err)
+	}
+	if len(trimmed) > targetBudget {
+		t.Errorf("trimmed length %d exceeds budget %d", len(trimmed), targetBudget)
+	}
+	if !strings.Contains(trimmed, "SYS_KEEP") || !strings.Contains(trimmed, "FIRST_USER_KEEP") || !strings.Contains(trimmed, "LATEST_USER_KEEP") {
+		t.Errorf("expected head + latest messages to be preserved, got: %q", trimmed)
+	}
+	if !strings.Contains(trimmed, "earlier messages trimmed to fit context limit") {
+		t.Errorf("expected trim marker in prompt, got: %q", trimmed)
+	}
+	if strings.Contains(trimmed, longMiddle+"1") {
+		t.Errorf("expected oldest middle message to be dropped, got: %q", trimmed)
 	}
 }
 

@@ -739,7 +739,8 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	var metadata []interface{}
 	var matchedIdx int
 	var toolsAlreadyDeclared bool
-	client, clientKey, metadata, matchedIdx, toolsAlreadyDeclared = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
+	var isEmptyRetry bool
+	client, clientKey, metadata, matchedIdx, toolsAlreadyDeclared, isEmptyRetry = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
 
 	// Only initialize if not anonymous and not already healthy
 	if !client.anonymous && !client.IsHealthy() {
@@ -750,9 +751,12 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		}
 	}
 
-	prompt, err := buildChatPromptWithOptions(chatReq, matchedIdx, toolsAlreadyDeclared)
+	prompt, err := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, cfg.MaxPromptAction)
 	if err != nil {
 		return executorResponse{}, err
+	}
+	if isEmptyRetry {
+		prompt += "\n[Note: The previous attempt for this turn returned an empty response. Please answer the latest message now.]\n"
 	}
 
 	files, err := client.extractImageURLsFromMessages(ctx, chatReq.Messages)
@@ -886,6 +890,21 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	}
 
 	if strings.TrimSpace(finalText) == "" && len(toolCalls) == 0 && strings.TrimSpace(finalReasoning) == "" {
+		if !cfg.TemporaryChats {
+			cid, rid, rcid := finalCid, finalRid, finalRcid
+			if cid == "" && len(metadata) >= 3 {
+				cid, _ = metadata[0].(string)
+				rid, _ = metadata[1].(string)
+				rcid, _ = metadata[2].(string)
+			}
+			if cid != "" {
+				storedToolsHash := ""
+				if len(chatReq.Tools) > 0 && tcMode != "none" {
+					storedToolsHash = toolsSpecHash(chatReq.Tools)
+				}
+				storeEmptyRetrySession(clientKey, sessionModelKey, chatReq.Messages, cid, rid, rcid, storedToolsHash)
+			}
+		}
 		return executorResponse{}, emptyResponseError(len(prompt))
 	}
 
@@ -967,7 +986,8 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	var metadata []interface{}
 	var matchedIdx int
 	var toolsAlreadyDeclared bool
-	client, clientKey, metadata, matchedIdx, toolsAlreadyDeclared = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
+	var isEmptyRetry bool
+	client, clientKey, metadata, matchedIdx, toolsAlreadyDeclared, isEmptyRetry = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
 
 	if !client.anonymous && !client.IsHealthy() {
 		ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -989,19 +1009,19 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		}
 	}
 
-	prompt, err := buildChatPromptWithOptions(chatReq, matchedIdx, toolsAlreadyDeclared)
+	prompt, err := applyPromptBudget(chatReq, matchedIdx, toolsAlreadyDeclared, cfg.MaxPromptBytes, cfg.MaxPromptAction)
 	if err != nil {
+		pe := asPluginError(err)
 		closeReq := streamCloseRequest{
-			StreamID: streamID,
-			Error:    err.Error(),
-			ErrorDetail: &envelopeError{
-				Code:       errorCodeRequestScoped,
-				Message:    err.Error(),
-				HTTPStatus: http.StatusBadRequest,
-			},
+			StreamID:    streamID,
+			Error:       pe.Message,
+			ErrorDetail: pe.envelopeError(),
 		}
 		_, _ = callHost(methodHostStreamClose, closeReq)
 		return
+	}
+	if isEmptyRetry {
+		prompt += "\n[Note: The previous attempt for this turn returned an empty response. Please answer the latest message now.]\n"
 	}
 
 	files, err := client.extractImageURLsFromMessages(ctx, chatReq.Messages)
@@ -1143,6 +1163,48 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	hasTools := len(chatReq.Tools) > 0
 	bufferForProtocol := hasTools || protocol != protocolChatCompletions
 
+	var keepaliveInterval time.Duration
+	if v := strings.TrimSpace(cfg.StreamKeepaliveInterval); v != "" && v != "0" && v != "0s" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 5*time.Second {
+			keepaliveInterval = d
+		}
+	}
+
+	var keepaliveWG sync.WaitGroup
+	var keepaliveStop chan struct{}
+	var keepaliveStopOnce sync.Once
+	stopKeepalive := func() {
+		keepaliveStopOnce.Do(func() {
+			if keepaliveStop != nil {
+				close(keepaliveStop)
+				keepaliveWG.Wait()
+			}
+		})
+	}
+	if bufferForProtocol && keepaliveInterval > 0 {
+		keepaliveStop = make(chan struct{})
+		keepaliveWG.Add(1)
+		go func() {
+			defer keepaliveWG.Done()
+			ticker := time.NewTicker(keepaliveInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-keepaliveStop:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					_, _ = callHost(methodHostStreamEmit, streamEmitRequest{
+						StreamID: streamID,
+						Payload:  []byte(": keepalive\n\n"),
+					})
+				}
+			}
+		}()
+	}
+	defer stopKeepalive()
+
 	// Single stream ID and created timestamp for the entire stream
 	streamIDForChunks := fmt.Sprintf("chatcmpl-%s", generateShortID())
 	streamCreated := time.Now().Unix()
@@ -1162,6 +1224,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
+				stopKeepalive()
 				closeReq := streamCloseRequest{
 					StreamID: streamID,
 					Error:    ctx.Err().Error(),
@@ -1210,6 +1273,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			if isRateLimitError(bardErr) {
 				recordQuotaRateLimit(clientKey, model.ID, 0)
 			}
+			stopKeepalive()
 			closeReq := streamCloseRequest{
 				StreamID: streamID,
 				Error:    bardErr.Error(),
@@ -1244,6 +1308,8 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		break
 	}
 
+	stopKeepalive()
+
 	if lastErr != nil {
 		pe := classifyExecutionError(lastErr)
 		closeReq := streamCloseRequest{
@@ -1277,6 +1343,21 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	}
 
 	if strings.TrimSpace(finalAssistantContent) == "" && len(toolCalls) == 0 && strings.TrimSpace(finalReasoning) == "" {
+		if !cfg.TemporaryChats {
+			cid, rid, rcid := finalCid, finalRid, finalRcid
+			if cid == "" && len(metadata) >= 3 {
+				cid, _ = metadata[0].(string)
+				rid, _ = metadata[1].(string)
+				rcid, _ = metadata[2].(string)
+			}
+			if cid != "" {
+				storedToolsHash := ""
+				if hasTools && tcMode != "none" {
+					storedToolsHash = toolsSpecHash(chatReq.Tools)
+				}
+				storeEmptyRetrySession(clientKey, sessionModelKey, chatReq.Messages, cid, rid, rcid, storedToolsHash)
+			}
+		}
 		pe := emptyResponseError(len(prompt))
 		closeReq := streamCloseRequest{
 			StreamID:    streamID,

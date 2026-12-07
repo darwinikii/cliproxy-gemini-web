@@ -1125,6 +1125,12 @@ func pluginRegistration() registration {
 				{Name: "gemini_bl", Type: "string", Default: "boq_assistant-bard-web-server_20260716.08_p0", Description: "Fallback build label for anonymous mode."},
 				{Name: "cookie_cache_dir", Type: "string", Default: "", Description: "Optional directory to cache rotated __Secure-1PSIDTS files."},
 				{Name: "error_replies", Type: "string", Default: "", Description: "Additional canned error replies to retry (one per line, YAML list format)."},
+				{Name: "max_prompt_bytes", Type: "integer", Default: 180000, Description: "Maximum prompt size in bytes before applying max_prompt_action (0 disables)."},
+				{Name: "max_prompt_action", Type: "enum", Default: "trim", EnumValues: []string{"trim", "error"}, Description: "Action when prompt exceeds max_prompt_bytes: trim middle messages or return HTTP 413 error."},
+				{Name: "stream_keepalive_interval", Type: "string", Default: "15s", Description: "SSE comment keepalive interval while buffering streamed tool/protocol responses (0s disables, minimum 5s)."},
+				{Name: "session_idle_ttl", Type: "string", Default: "6h", Description: "Idle TTL for tool-using agent sessions in the auto-session cache."},
+				{Name: "session_oneshot_ttl", Type: "string", Default: "30m", Description: "Idle TTL for non-tool one-shot sessions in the auto-session cache."},
+				{Name: "session_cache_size", Type: "integer", Default: 512, Description: "Maximum number of cached auto-sessions (minimum 16)."},
 			},
 		},
 		Capabilities: registrationCapability{

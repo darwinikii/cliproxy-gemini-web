@@ -2,13 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func resetConvSessionCache() {
 	convSessionMu.Lock()
 	convSessionCache = make(map[string]convSessionEntry)
+	emptyRetryCache = make(map[string]convSessionEntry)
 	cidToClientKey = make(map[string]string)
 	cidToToolsHash = make(map[string]string)
 	convSessionLoaded = true
@@ -402,9 +405,9 @@ func TestResolveSessionAffinityToolsAlreadyDeclared(t *testing.T) {
 		},
 		Tools: toolsV1Reformatted,
 	}
-	_, _, meta, matchedIdx, alreadyDeclared := resolveSessionAffinity(cfg, &reqSame, nil, clientKey, model)
-	if len(meta) != 3 || matchedIdx != 1 {
-		t.Fatalf("expected auto affinity match, got meta=%v matchedIdx=%d", meta, matchedIdx)
+	_, _, meta, matchedIdx, alreadyDeclared, isEmptyRetry := resolveSessionAffinity(cfg, &reqSame, nil, clientKey, model)
+	if len(meta) != 3 || matchedIdx != 1 || isEmptyRetry {
+		t.Fatalf("expected auto affinity match, got meta=%v matchedIdx=%d isEmptyRetry=%v", meta, matchedIdx, isEmptyRetry)
 	}
 	if !alreadyDeclared {
 		t.Error("expected toolsAlreadyDeclared=true for identical tool schema in resumed session")
@@ -417,7 +420,7 @@ func TestResolveSessionAffinityToolsAlreadyDeclared(t *testing.T) {
 		Messages:       []chatMessage{{Role: "user", Content: json.RawMessage(`"Next step"`)}},
 		Tools:          toolsV1,
 	}
-	_, _, _, _, alreadyDeclaredExplicit := resolveSessionAffinity(cfg, &reqExplicit, nil, clientKey, model)
+	_, _, _, _, alreadyDeclaredExplicit, _ := resolveSessionAffinity(cfg, &reqExplicit, nil, clientKey, model)
 	if !alreadyDeclaredExplicit {
 		t.Error("expected toolsAlreadyDeclared=true for explicit conversation_id with matching tools hash")
 	}
@@ -432,7 +435,7 @@ func TestResolveSessionAffinityToolsAlreadyDeclared(t *testing.T) {
 		},
 		Tools: toolsV2,
 	}
-	_, _, _, _, alreadyDeclaredChanged := resolveSessionAffinity(cfg, &reqChanged, nil, clientKey, model)
+	_, _, _, _, alreadyDeclaredChanged, _ := resolveSessionAffinity(cfg, &reqChanged, nil, clientKey, model)
 	if alreadyDeclaredChanged {
 		t.Error("expected toolsAlreadyDeclared=false when tools list changes")
 	}
@@ -445,8 +448,140 @@ func TestResolveSessionAffinityToolsAlreadyDeclared(t *testing.T) {
 		Tools:          toolsV1,
 		ToolChoice:     "none",
 	}
-	_, _, _, _, alreadyDeclaredNone := resolveSessionAffinity(cfg, &reqNone, nil, clientKey, model)
+	_, _, _, _, alreadyDeclaredNone, _ := resolveSessionAffinity(cfg, &reqNone, nil, clientKey, model)
 	if alreadyDeclaredNone {
 		t.Error("expected toolsAlreadyDeclared=false when tool_choice is none")
+	}
+}
+
+func TestEmptyResponseSessionRecovery(t *testing.T) {
+	resetConvSessionCache()
+
+	clientKey := "cookie:account-empty-retry"
+	model := "gemini-4-neon"
+	cfg := defaultConfig()
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"terminal","parameters":{}}}`),
+	}
+	tHash := toolsSpecHash(tools)
+
+	submitted := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"Turn 1"`)},
+		{Role: "assistant", Content: json.RawMessage(`"Reply 1"`)},
+		{Role: "user", Content: json.RawMessage(`"Turn 2 that returned empty"`)},
+	}
+
+	storeEmptyRetrySession(clientKey, model, submitted, "c_empty1", "r_empty2", "rc_empty3", tHash)
+
+	// Different message should NOT hit emptyRetryCache
+	otherReq := chatCompletionRequest{
+		Model: model,
+		Messages: []chatMessage{
+			{Role: "user", Content: json.RawMessage(`"Completely different turn"`)},
+		},
+		Tools: tools,
+	}
+	_, _, _, _, _, otherEmptyRetry := resolveSessionAffinity(cfg, &otherReq, nil, clientKey, model)
+	if otherEmptyRetry {
+		t.Error("expected different message to miss emptyRetryCache")
+	}
+
+	// Exact retry hits emptyRetryCache with isEmptyRetry=true and is consumed (one-shot)
+	retryReq := chatCompletionRequest{
+		Model:    model,
+		Messages: submitted,
+		Tools:    tools,
+	}
+	_, _, meta, matchedIdx, toolsDeclared, isEmptyRetry := resolveSessionAffinity(cfg, &retryReq, nil, clientKey, model)
+	if !isEmptyRetry {
+		t.Fatal("expected exact retry to hit emptyRetryCache")
+	}
+	if len(meta) != 3 || meta[0] != "c_empty1" {
+		t.Errorf("unexpected metadata: %v", meta)
+	}
+	if matchedIdx != 1 {
+		t.Errorf("matchedIdx = %d, want 1 (last assistant before current turn)", matchedIdx)
+	}
+	if !toolsDeclared {
+		t.Error("expected toolsAlreadyDeclared=true on empty retry with same tools")
+	}
+	if retryReq.ConversationID != "c_empty1|r_empty2|rc_empty3" {
+		t.Errorf("ConversationID = %q, want c_empty1|r_empty2|rc_empty3", retryReq.ConversationID)
+	}
+
+	// Second retry with the same messages should NOT hit again (one-shot consumption)
+	retryReq2 := chatCompletionRequest{
+		Model:    model,
+		Messages: submitted,
+		Tools:    tools,
+	}
+	_, _, _, _, _, isEmptyRetry2 := resolveSessionAffinity(cfg, &retryReq2, nil, clientKey, model)
+	if isEmptyRetry2 {
+		t.Error("expected emptyRetryCache entry to be consumed after first retry")
+	}
+}
+
+func TestSessionDualTTLAndEvictionPreference(t *testing.T) {
+	resetConvSessionCache()
+	origCfg := currentConfig()
+	t.Cleanup(func() { setConfig(origCfg) })
+
+	cfg := defaultConfig()
+	cfg.SessionIdleTTL = "2h"
+	cfg.SessionOneshotTTL = "10m"
+	cfg.SessionCacheSize = 16
+	setConfig(cfg)
+
+	now := time.Now()
+	oneshotMsgs := []chatMessage{{Role: "user", Content: json.RawMessage(`"Quick question"`)}}
+	agentMsgs := []chatMessage{{Role: "user", Content: json.RawMessage(`"Agent task"`)}}
+
+	storeAutoSession("k1", "gemini-4-neon", oneshotMsgs, "Quick answer", nil, "c_oneshot", "r1", "rc1", "")
+	storeAutoSession("k1", "gemini-4-neon", agentMsgs, "Agent reply", nil, "c_agent", "r2", "rc2", "hash_agent")
+
+	// Backdate both entries by 30 minutes (> 10m oneshot TTL, < 2h agent TTL)
+	convSessionMu.Lock()
+	for fp, entry := range convSessionCache {
+		entry.UpdatedAt = now.Add(-30 * time.Minute)
+		convSessionCache[fp] = entry
+	}
+	convSessionMu.Unlock()
+
+	oneshotFollowup := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"Quick question"`)},
+		{Role: "assistant", Content: json.RawMessage(`"Quick answer"`)},
+		{Role: "user", Content: json.RawMessage(`"Followup"`)},
+	}
+	if _, _, _, _, ok := lookupAutoSession("gemini-4-neon", oneshotFollowup); ok {
+		t.Error("expected one-shot session to expire after 30m (> 10m oneshot TTL)")
+	}
+
+	agentFollowup := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"Agent task"`)},
+		{Role: "assistant", Content: json.RawMessage(`"Agent reply"`)},
+		{Role: "user", Content: json.RawMessage(`"Next step"`)},
+	}
+	if _, _, _, _, ok := lookupAutoSession("gemini-4-neon", agentFollowup); !ok {
+		t.Error("expected tool-using agent session to survive 30m (< 2h idle TTL)")
+	}
+
+	// Eviction preference: fill cache to capacity (16) with 1 old agent session + 15 newer oneshot sessions,
+	// then insert 1 more entry -> oldest oneshot must be evicted, preserving the older agent session.
+	resetConvSessionCache()
+	storeAutoSession("k1", "gemini-4-neon", agentMsgs, "Agent reply", nil, "c_agent_keep", "r", "rc", "hash_keep")
+	convSessionMu.Lock()
+	for fp, e := range convSessionCache {
+		e.UpdatedAt = now.Add(-10 * time.Minute)
+		convSessionCache[fp] = e
+	}
+	convSessionMu.Unlock()
+
+	for i := 0; i < 16; i++ {
+		m := []chatMessage{{Role: "user", Content: json.RawMessage(fmt.Sprintf("%q", fmt.Sprintf("oneshot-%d", i)))}}
+		storeAutoSession("k1", "gemini-4-neon", m, "ok", nil, fmt.Sprintf("c_os_%d", i), "r", "rc", "")
+	}
+
+	if _, _, _, _, ok := lookupAutoSession("gemini-4-neon", agentFollowup); !ok {
+		t.Error("expected older tool-using agent session to be preserved while newer one-shot sessions are evicted first")
 	}
 }

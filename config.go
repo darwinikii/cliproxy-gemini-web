@@ -37,27 +37,39 @@ type pluginConfig struct {
 	Proxy                  string
 	DefaultModel           string
 	ReasoningEffort        string
-	GeminiBL               string
-	CookieCacheDir         string
-	ErrorReplies           []string
+	GeminiBL                string
+	CookieCacheDir          string
+	ErrorReplies            []string
+	MaxPromptBytes          int
+	MaxPromptAction         string
+	StreamKeepaliveInterval string
+	SessionIdleTTL          string
+	SessionOneshotTTL       string
+	SessionCacheSize        int
 	// Internal: populated from host config
 	AuthDir string
 }
 
 func defaultConfig() pluginConfig {
 	return pluginConfig{
-		RefreshIntervalMinutes: 1440,
-		MaxRetries:             3,
-		FirstResponseTimeout:   "180s",
-		StreamIdleTimeout:      "60s",
-		RequestTimeout:         "5m",
-		DefaultModel:           "gemini-auto",
-		GeminiBL:               "boq_assistant-bard-web-server_20260716.08_p0",
-		ReasoningEffort:        "",
-		AllowAnonymous:         false,
-		TemporaryChats:         false,
-		SaveHistory:            true,
-		ErrorReplies:           nil,
+		RefreshIntervalMinutes:  1440,
+		MaxRetries:              3,
+		FirstResponseTimeout:    "180s",
+		StreamIdleTimeout:       "60s",
+		RequestTimeout:          "5m",
+		DefaultModel:            "gemini-auto",
+		GeminiBL:                "boq_assistant-bard-web-server_20260716.08_p0",
+		ReasoningEffort:         "",
+		AllowAnonymous:          false,
+		TemporaryChats:          false,
+		SaveHistory:             true,
+		ErrorReplies:            nil,
+		MaxPromptBytes:          180000,
+		MaxPromptAction:         "trim",
+		StreamKeepaliveInterval: "15s",
+		SessionIdleTTL:          "6h",
+		SessionOneshotTTL:       "30m",
+		SessionCacheSize:        512,
 	}
 }
 
@@ -71,6 +83,7 @@ func setConfig(cfg pluginConfig) {
 	configState.value = cfg
 	configState.Unlock()
 	invalidateModels()
+	enforceSessionCacheLimit(cfg)
 }
 
 func currentConfig() pluginConfig {
@@ -187,6 +200,46 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.GeminiBL = value
 		case "cookie_cache_dir":
 			cfg.CookieCacheDir = expandHome(value)
+		case "max_prompt_bytes":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid max_prompt_bytes %q: must be an integer >= 0", lineNo+1, value)
+			}
+			cfg.MaxPromptBytes = parsed
+		case "max_prompt_action":
+			act := strings.ToLower(strings.TrimSpace(value))
+			if act != "trim" && act != "error" {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid max_prompt_action %q: must be \"trim\" or \"error\"", lineNo+1, value)
+			}
+			cfg.MaxPromptAction = act
+		case "stream_keepalive_interval":
+			v := strings.TrimSpace(value)
+			if v == "0" {
+				v = "0s"
+			}
+			d, err := time.ParseDuration(v)
+			if err != nil || d < 0 || (d > 0 && d < 5*time.Second) {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: must be 0s or a duration >= 5s", lineNo+1, value)
+			}
+			cfg.StreamKeepaliveInterval = v
+		case "session_idle_ttl":
+			d, err := time.ParseDuration(value)
+			if err != nil || d <= 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid session_idle_ttl %q: must be a positive duration", lineNo+1, value)
+			}
+			cfg.SessionIdleTTL = value
+		case "session_oneshot_ttl":
+			d, err := time.ParseDuration(value)
+			if err != nil || d <= 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid session_oneshot_ttl %q: must be a positive duration", lineNo+1, value)
+			}
+			cfg.SessionOneshotTTL = value
+		case "session_cache_size":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 16 {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid session_cache_size %q: must be an integer >= 16", lineNo+1, value)
+			}
+			cfg.SessionCacheSize = parsed
 		case "error_replies":
 			// Handle YAML literal block (|) and regular lines
 			if value == "|" || value == "" {

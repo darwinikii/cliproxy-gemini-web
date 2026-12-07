@@ -173,6 +173,82 @@ func buildChatPromptWithOptions(req chatCompletionRequest, matchedIdx int, tools
 	return b.String(), nil
 }
 
+func applyPromptBudget(req chatCompletionRequest, matchedIdx int, toolsAlreadyDeclared bool, maxBytes int, action string) (string, error) {
+	prompt, err := buildChatPromptWithOptions(req, matchedIdx, toolsAlreadyDeclared)
+	if err != nil {
+		return "", err
+	}
+	if maxBytes <= 0 || len(prompt) <= maxBytes {
+		return prompt, nil
+	}
+
+	if strings.EqualFold(strings.TrimSpace(action), "error") {
+		return "", pError(errorCodeRequestScoped, fmt.Sprintf("prompt size %d bytes exceeds max_prompt_bytes (%d)", len(prompt), maxBytes), http.StatusRequestEntityTooLarge)
+	}
+
+	if req.ConversationID != "" {
+		return prompt, nil
+	}
+
+	headEnd := 0
+	for headEnd < len(req.Messages) {
+		role := strings.ToLower(strings.TrimSpace(req.Messages[headEnd].Role))
+		if role == "system" || role == "developer" {
+			headEnd++
+			continue
+		}
+		break
+	}
+	if headEnd < len(req.Messages) {
+		role := strings.ToLower(strings.TrimSpace(req.Messages[headEnd].Role))
+		if role == "" || role == "user" {
+			headEnd++
+		}
+	}
+
+	head := req.Messages[:headEnd]
+	rest := req.Messages[headEnd:]
+	if len(rest) <= 1 {
+		return prompt, nil
+	}
+
+	maxDrop := len(rest) - 1
+	buildWithDrop := func(drop int) (string, error) {
+		markerText := fmt.Sprintf("[... %d earlier messages trimmed to fit context limit ...]", drop)
+		marker := chatMessage{
+			Role:    "system",
+			Content: json.RawMessage(fmt.Sprintf("%q", markerText)),
+		}
+		msgs := make([]chatMessage, 0, len(head)+1+len(rest)-drop)
+		msgs = append(msgs, head...)
+		msgs = append(msgs, marker)
+		msgs = append(msgs, rest[drop:]...)
+		trimmedReq := req
+		trimmedReq.Messages = msgs
+		return buildChatPromptWithOptions(trimmedReq, matchedIdx, toolsAlreadyDeclared)
+	}
+
+	bestPrompt := ""
+	lo, hi := 1, maxDrop
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cand, err := buildWithDrop(mid)
+		if err != nil {
+			return "", err
+		}
+		if len(cand) <= maxBytes {
+			bestPrompt = cand
+			hi = mid - 1
+		} else {
+			lo = mid + 1
+		}
+	}
+	if bestPrompt != "" {
+		return bestPrompt, nil
+	}
+	return buildWithDrop(maxDrop)
+}
+
 func parseToolChoice(raw any) (mode string, forcedName string) {
 	switch v := raw.(type) {
 	case string:
@@ -250,7 +326,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 
 func writeToolInstructionWithChoice(b *strings.Builder, tools []json.RawMessage, tcMode, tcForced string) {
 	b.WriteString("[Client Tools Protocol]\n")
-	b.WriteString("The client host provides and executes the tools listed below whenever you emit a [Call:tool_name] block. You do not execute commands or access local resources yourself; the client runs each tool call on your behalf and returns the output in the next message.\n")
+	b.WriteString("The client host provides and executes the tools listed below whenever you emit a <function_calls> block. You do not execute commands or access local resources yourself; the client runs each tool call on your behalf and returns the output in the next message.\n")
 	b.WriteString("Available client tool definitions:\n")
 	for _, tool := range tools {
 		b.WriteString(compactJSON(string(tool)))
@@ -269,10 +345,10 @@ func writeToolInstructionWithChoice(b *strings.Builder, tools []json.RawMessage,
 	default:
 		b.WriteString("\nWhenever a provided tool matches the user's request or the user asks to use a tool, invoke that tool instead of answering from memory or asking the user to run commands manually.\n")
 	}
-	b.WriteString("To call a tool, use this exact tag + code-fence format (multiple [Call:...] blocks are allowed):\n")
-	b.WriteString("[Call:tool_name]\n[Arg:param_name]\n```\nraw string value (no JSON escaping needed) OR JSON literal for number/boolean/array/object\n```\n[/Arg]\n[/Call]\n")
-	b.WriteString("For string arguments (especially code), write the raw text verbatim inside the backtick fence with ZERO JSON escaping. If the argument text itself contains ```, wrap it with a longer fence such as ````.\n")
-	b.WriteString("If no tool call is needed, provide your regular assistant response without any [Call:...] block.\n\n")
+	b.WriteString("To call a tool, use this exact XML format (multiple <invoke> blocks inside <function_calls> are allowed):\n")
+	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">raw value here</parameter>\n</invoke>\n</function_calls>\n")
+	b.WriteString("Write string parameter values verbatim inside <parameter name=\"...\">...</parameter> with NO JSON escaping (backslashes, regexes like \\s, quotes, and multiline code go verbatim). For structured JSON parameters (objects, arrays, numbers, booleans), write valid JSON inside <parameter>.\n")
+	b.WriteString("If no tool call is needed, provide your regular assistant response without any <function_calls> block.\n\n")
 }
 
 func writeToolReminderFooter(b *strings.Builder, tools []json.RawMessage) {
@@ -281,7 +357,7 @@ func writeToolReminderFooter(b *strings.Builder, tools []json.RawMessage) {
 
 func writeToolReminderFooterWithChoice(b *strings.Builder, tools []json.RawMessage, tcMode, tcForced string) {
 	b.WriteString("\n[Active Client Tools]\n")
-	b.WriteString("Client-side tools are active for this turn. Emit [Call:tool_name][Arg:param]...[/Arg][/Call] whenever a tool is needed; the client host executes it and returns the output.")
+	b.WriteString("Client-side tools are active for this turn. Emit <function_calls><invoke name=\"...\"><parameter name=\"...\">...</parameter></invoke></function_calls> whenever a tool is needed; the client host executes it and returns the output.")
 	if names := toolNamesFromSpecs(tools); len(names) > 0 {
 		b.WriteString(" Available tools: ")
 		b.WriteString(strings.Join(names, ", "))
@@ -289,11 +365,11 @@ func writeToolReminderFooterWithChoice(b *strings.Builder, tools []json.RawMessa
 	}
 	switch tcMode {
 	case "required":
-		b.WriteString(" You MUST call a tool using [Call:tool_name][Arg:param]...[/Arg][/Call].\n")
+		b.WriteString(" You MUST call a tool using <function_calls><invoke name=\"tool_name\"><parameter name=\"param\">...</parameter></invoke></function_calls>.\n")
 	case "function":
-		b.WriteString(" You MUST call \"" + tcForced + "\" using [Call:" + tcForced + "][Arg:param]...[/Arg][/Call].\n")
+		b.WriteString(" You MUST call \"" + tcForced + "\" using <function_calls><invoke name=\"" + tcForced + "\"><parameter name=\"param\">...</parameter></invoke></function_calls>.\n")
 	default:
-		b.WriteString(" If a tool is needed, reply with [Call:tool_name][Arg:param]...[/Arg][/Call].\n")
+		b.WriteString(" If a tool is needed, reply with <function_calls><invoke name=\"tool_name\"><parameter name=\"param\">...</parameter></invoke></function_calls>.\n")
 	}
 }
 
@@ -1011,11 +1087,374 @@ func parseTagToolCalls(text string, tools []json.RawMessage) ([]openAIToolCall, 
 	return toolCalls, strings.TrimSpace(clean.String()), true
 }
 
+type toolParamSchema struct {
+	allowsString bool
+	allowsObject bool
+	allowsArray  bool
+	allowsScalar bool
+	hasKnownType bool
+}
+
+type declaredToolSchema struct {
+	exactName            string
+	properties           map[string]toolParamSchema
+	additionalProperties bool
+}
+
+func parseParamSchemaType(raw json.RawMessage) toolParamSchema {
+	var ps toolParamSchema
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ps
+	}
+	addType := func(t string) {
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "string":
+			ps.allowsString = true
+			ps.hasKnownType = true
+		case "object":
+			ps.allowsObject = true
+			ps.hasKnownType = true
+		case "array":
+			ps.allowsArray = true
+			ps.hasKnownType = true
+		case "integer", "number", "boolean", "null":
+			ps.allowsScalar = true
+			ps.hasKnownType = true
+		}
+	}
+	var single string
+	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
+		addType(single)
+		return ps
+	}
+	var list []string
+	if err := json.Unmarshal([]byte(trimmed), &list); err == nil {
+		for _, item := range list {
+			addType(item)
+		}
+	}
+	return ps
+}
+
+func parseDeclaredToolSchemas(tools []json.RawMessage) (map[string]declaredToolSchema, map[string]declaredToolSchema) {
+	exact := make(map[string]declaredToolSchema, len(tools))
+	lower := make(map[string]declaredToolSchema, len(tools))
+	for _, raw := range tools {
+		var spec struct {
+			Function struct {
+				Name       string `json:"name"`
+				Parameters struct {
+					Properties map[string]struct {
+						Type json.RawMessage `json:"type"`
+					} `json:"properties"`
+					AdditionalProperties json.RawMessage `json:"additionalProperties"`
+				} `json:"parameters"`
+			} `json:"function"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			continue
+		}
+		name := strings.TrimSpace(spec.Function.Name)
+		if name == "" {
+			continue
+		}
+		schema := declaredToolSchema{
+			exactName:  name,
+			properties: make(map[string]toolParamSchema, len(spec.Function.Parameters.Properties)),
+		}
+		for k, v := range spec.Function.Parameters.Properties {
+			schema.properties[k] = parseParamSchemaType(v.Type)
+		}
+		if len(spec.Function.Parameters.AdditionalProperties) > 0 {
+			var ap bool
+			if err := json.Unmarshal(spec.Function.Parameters.AdditionalProperties, &ap); err == nil && ap {
+				schema.additionalProperties = true
+			}
+		}
+		exact[name] = schema
+		lower[strings.ToLower(name)] = schema
+	}
+	return exact, lower
+}
+
+func stripAtMostOneEdgeNewline(s string) string {
+	if strings.HasPrefix(s, "\r\n") {
+		s = s[2:]
+	} else if strings.HasPrefix(s, "\n") {
+		s = s[1:]
+	}
+	if strings.HasSuffix(s, "\r\n") {
+		s = s[:len(s)-2]
+	} else if strings.HasSuffix(s, "\n") {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+func parseXMLOpenTagNameAttr(s string, pos int, tagName string) (nameAttr string, bodyStart int, ok bool) {
+	prefix := "<" + tagName
+	if !strings.HasPrefix(s[pos:], prefix) {
+		return "", 0, false
+	}
+	i := pos + len(prefix)
+	if i >= len(s) || (s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') {
+		return "", 0, false
+	}
+
+	var quote byte
+	tagEnd := -1
+	for j := i; j < len(s); j++ {
+		c := s[j]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '>' {
+			tagEnd = j
+			break
+		}
+	}
+	if tagEnd < 0 {
+		return "", 0, false
+	}
+
+	attrs := strings.TrimSpace(s[i:tagEnd])
+	// Find name="..." or name='...'
+	k := 0
+	for k < len(attrs) {
+		for k < len(attrs) && (attrs[k] == ' ' || attrs[k] == '\t' || attrs[k] == '\r' || attrs[k] == '\n') {
+			k++
+		}
+		if k >= len(attrs) {
+			break
+		}
+		keyStart := k
+		for k < len(attrs) && attrs[k] != '=' && attrs[k] != ' ' && attrs[k] != '\t' && attrs[k] != '\r' && attrs[k] != '\n' {
+			k++
+		}
+		attrKey := attrs[keyStart:k]
+		for k < len(attrs) && (attrs[k] == ' ' || attrs[k] == '\t' || attrs[k] == '\r' || attrs[k] == '\n') {
+			k++
+		}
+		if k >= len(attrs) || attrs[k] != '=' {
+			return "", 0, false
+		}
+		k++
+		for k < len(attrs) && (attrs[k] == ' ' || attrs[k] == '\t' || attrs[k] == '\r' || attrs[k] == '\n') {
+			k++
+		}
+		if k >= len(attrs) || (attrs[k] != '"' && attrs[k] != '\'') {
+			return "", 0, false
+		}
+		q := attrs[k]
+		k++
+		valStart := k
+		for k < len(attrs) && attrs[k] != q {
+			k++
+		}
+		if k >= len(attrs) {
+			return "", 0, false
+		}
+		attrVal := attrs[valStart:k]
+		k++
+		if attrKey == "name" {
+			nameAttr = strings.TrimSpace(attrVal)
+		}
+	}
+	if nameAttr == "" {
+		return "", 0, false
+	}
+	return nameAttr, tagEnd + 1, true
+}
+
+func skipXMLWhitespace(s string, pos int) int {
+	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n') {
+		pos++
+	}
+	return pos
+}
+
+func parseFunctionCallsXML(text string, tools []json.RawMessage) ([]openAIToolCall, string, bool) {
+	const (
+		openFC  = "<function_calls>"
+		closeFC = "</function_calls>"
+	)
+	if !strings.Contains(text, openFC) {
+		return nil, text, false
+	}
+
+	exactTools, lowerTools := parseDeclaredToolSchemas(tools)
+	hasDeclaredTools := len(exactTools) > 0
+
+	type span struct{ start, end int }
+	var spans []span
+	var toolCalls []openAIToolCall
+
+	pos := 0
+	for {
+		relStart := strings.Index(text[pos:], openFC)
+		if relStart < 0 {
+			break
+		}
+		fcStart := pos + relStart
+		fcBodyStart := fcStart + len(openFC)
+		relEnd := strings.Index(text[fcBodyStart:], closeFC)
+		if relEnd < 0 {
+			return nil, text, false
+		}
+		fcBodyEnd := fcBodyStart + relEnd
+		fcEnd := fcBodyEnd + len(closeFC)
+		fcBody := text[fcBodyStart:fcBodyEnd]
+
+		p := skipXMLWhitespace(fcBody, 0)
+		blockInvokes := 0
+		for p < len(fcBody) {
+			invName, invBodyStart, ok := parseXMLOpenTagNameAttr(fcBody, p, "invoke")
+			if !ok {
+				return nil, text, false
+			}
+			relInvClose := strings.Index(fcBody[invBodyStart:], "</invoke>")
+			if relInvClose < 0 {
+				return nil, text, false
+			}
+			invBody := fcBody[invBodyStart : invBodyStart+relInvClose]
+			p = skipXMLWhitespace(fcBody, invBodyStart+relInvClose+len("</invoke>"))
+
+			var toolSchema declaredToolSchema
+			hasMatchedTool := false
+			if hasDeclaredTools {
+				if matched, ok := exactTools[invName]; ok {
+					toolSchema = matched
+					invName = matched.exactName
+					hasMatchedTool = true
+				} else if matched, ok := lowerTools[strings.ToLower(invName)]; ok {
+					toolSchema = matched
+					invName = matched.exactName
+					hasMatchedTool = true
+				} else {
+					return nil, text, false
+				}
+			}
+
+			seenParams := make(map[string]bool)
+			argsMap := make(map[string]json.RawMessage)
+
+			q := skipXMLWhitespace(invBody, 0)
+			for q < len(invBody) {
+				paramName, paramBodyStart, ok := parseXMLOpenTagNameAttr(invBody, q, "parameter")
+				if !ok {
+					return nil, text, false
+				}
+				relParamClose := strings.Index(invBody[paramBodyStart:], "</parameter>")
+				if relParamClose < 0 {
+					return nil, text, false
+				}
+				rawVal := stripAtMostOneEdgeNewline(invBody[paramBodyStart : paramBodyStart+relParamClose])
+				q = skipXMLWhitespace(invBody, paramBodyStart+relParamClose+len("</parameter>"))
+
+				if seenParams[paramName] {
+					return nil, text, false
+				}
+				seenParams[paramName] = true
+
+				if hasMatchedTool && len(toolSchema.properties) > 0 && !toolSchema.additionalProperties {
+					if _, declared := toolSchema.properties[paramName]; !declared {
+						return nil, text, false
+					}
+				}
+
+				propSchema, hasProp := toolSchema.properties[paramName]
+				if !hasProp || !propSchema.hasKnownType || propSchema.allowsString {
+					encoded, err := json.Marshal(rawVal)
+					if err != nil {
+						return nil, text, false
+					}
+					argsMap[paramName] = json.RawMessage(encoded)
+				} else {
+					trimmed := strings.TrimSpace(rawVal)
+					if trimmed == "" || !json.Valid([]byte(trimmed)) {
+						return nil, text, false
+					}
+					switch trimmed[0] {
+					case '{':
+						if !propSchema.allowsObject {
+							return nil, text, false
+						}
+					case '[':
+						if !propSchema.allowsArray {
+							return nil, text, false
+						}
+					case '"':
+						return nil, text, false
+					default:
+						if !propSchema.allowsScalar {
+							return nil, text, false
+						}
+					}
+					argsMap[paramName] = json.RawMessage(compactJSON(trimmed))
+				}
+			}
+
+			argsJSON := "{}"
+			if len(argsMap) > 0 {
+				encoded, err := json.Marshal(argsMap)
+				if err != nil {
+					return nil, text, false
+				}
+				argsJSON = string(encoded)
+			}
+
+			toolCalls = append(toolCalls, openAIToolCall{
+				Index: len(toolCalls),
+				ID:    fmt.Sprintf("call_%s", generateShortID()),
+				Type:  "function",
+				Function: openAIFunctionCallDesc{
+					Name:      invName,
+					Arguments: argsJSON,
+				},
+			})
+			blockInvokes++
+		}
+		if blockInvokes == 0 {
+			return nil, text, false
+		}
+		spans = append(spans, span{start: fcStart, end: fcEnd})
+		pos = fcEnd
+	}
+
+	if len(toolCalls) == 0 {
+		return nil, text, false
+	}
+
+	var clean strings.Builder
+	prev := 0
+	for _, sp := range spans {
+		if sp.start > prev {
+			clean.WriteString(text[prev:sp.start])
+		}
+		prev = sp.end
+	}
+	if prev < len(text) {
+		clean.WriteString(text[prev:])
+	}
+	return toolCalls, strings.TrimSpace(clean.String()), true
+}
+
 func parseToolCallsFromResponse(text string) ([]openAIToolCall, string, bool) {
 	return parseToolCallsWithSchema(text, nil)
 }
 
 func parseToolCallsWithSchema(text string, tools []json.RawMessage) ([]openAIToolCall, string, bool) {
+	if strings.Contains(text, "<function_calls>") {
+		return parseFunctionCallsXML(text, tools)
+	}
 	if calls, clean, ok := parseTagToolCalls(text, tools); ok {
 		return calls, clean, true
 	}

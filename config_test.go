@@ -30,6 +30,24 @@ func TestParsePluginConfig(t *testing.T) {
 				if cfg.ErrorReplies != nil {
 					t.Errorf("expected default ErrorReplies=nil, got %v", cfg.ErrorReplies)
 				}
+				if cfg.MaxPromptBytes != 180000 {
+					t.Errorf("expected default max_prompt_bytes=180000, got %d", cfg.MaxPromptBytes)
+				}
+				if cfg.MaxPromptAction != "trim" {
+					t.Errorf("expected default max_prompt_action=trim, got %q", cfg.MaxPromptAction)
+				}
+				if cfg.StreamKeepaliveInterval != "15s" {
+					t.Errorf("expected default stream_keepalive_interval=15s, got %q", cfg.StreamKeepaliveInterval)
+				}
+				if cfg.SessionIdleTTL != "6h" {
+					t.Errorf("expected default session_idle_ttl=6h, got %q", cfg.SessionIdleTTL)
+				}
+				if cfg.SessionOneshotTTL != "30m" {
+					t.Errorf("expected default session_oneshot_ttl=30m, got %q", cfg.SessionOneshotTTL)
+				}
+				if cfg.SessionCacheSize != 512 {
+					t.Errorf("expected default session_cache_size=512, got %d", cfg.SessionCacheSize)
+				}
 			},
 		},
 		{
@@ -51,6 +69,12 @@ default_model: "gemini-3.5-flash"
 reasoning_effort: "high"
 gemini_bl: "custom-build-label"
 cookie_cache_dir: "~/.cache/cookies"
+max_prompt_bytes: 120000
+max_prompt_action: "error"
+stream_keepalive_interval: "20s"
+session_idle_ttl: "8h"
+session_oneshot_ttl: "45m"
+session_cache_size: 256
 error_replies: |
   - "Custom error 1"
   - "Custom error 2"
@@ -109,6 +133,24 @@ error_replies: |
 				if len(cfg.ErrorReplies) != 2 {
 					t.Errorf("expected 2 error replies, got %d", len(cfg.ErrorReplies))
 				}
+				if cfg.MaxPromptBytes != 120000 {
+					t.Errorf("max_prompt_bytes mismatch: %d", cfg.MaxPromptBytes)
+				}
+				if cfg.MaxPromptAction != "error" {
+					t.Errorf("max_prompt_action mismatch: %s", cfg.MaxPromptAction)
+				}
+				if cfg.StreamKeepaliveInterval != "20s" {
+					t.Errorf("stream_keepalive_interval mismatch: %s", cfg.StreamKeepaliveInterval)
+				}
+				if cfg.SessionIdleTTL != "8h" {
+					t.Errorf("session_idle_ttl mismatch: %s", cfg.SessionIdleTTL)
+				}
+				if cfg.SessionOneshotTTL != "45m" {
+					t.Errorf("session_oneshot_ttl mismatch: %s", cfg.SessionOneshotTTL)
+				}
+				if cfg.SessionCacheSize != 256 {
+					t.Errorf("session_cache_size mismatch: %d", cfg.SessionCacheSize)
+				}
 			},
 		},
 		{
@@ -139,6 +181,45 @@ error_replies: |
 		{
 			name:    "invalid first_response_timeout",
 			yaml:    "first_response_timeout: not-a-duration",
+			wantErr: true,
+		},
+		{
+			name:    "invalid max_prompt_bytes negative",
+			yaml:    "max_prompt_bytes: -1",
+			wantErr: true,
+		},
+		{
+			name:    "invalid max_prompt_action",
+			yaml:    "max_prompt_action: drop",
+			wantErr: true,
+		},
+		{
+			name:    "invalid stream_keepalive_interval too small",
+			yaml:    "stream_keepalive_interval: 2s",
+			wantErr: true,
+		},
+		{
+			name: "stream_keepalive_interval 0 disables",
+			yaml: "stream_keepalive_interval: 0",
+			checkConfig: func(t *testing.T, cfg pluginConfig) {
+				if cfg.StreamKeepaliveInterval != "0s" {
+					t.Errorf("expected 0s, got %q", cfg.StreamKeepaliveInterval)
+				}
+			},
+		},
+		{
+			name:    "invalid session_idle_ttl",
+			yaml:    "session_idle_ttl: 0s",
+			wantErr: true,
+		},
+		{
+			name:    "invalid session_oneshot_ttl",
+			yaml:    "session_oneshot_ttl: -5m",
+			wantErr: true,
+		},
+		{
+			name:    "invalid session_cache_size too small",
+			yaml:    "session_cache_size: 8",
 			wantErr: true,
 		},
 	}
@@ -228,6 +309,8 @@ func TestConfigFieldsInRegistration(t *testing.T) {
 		"max_retries", "first_response_timeout", "stream_idle_timeout",
 		"request_timeout", "proxy", "default_model", "reasoning_effort",
 		"gemini_bl", "cookie_cache_dir", "error_replies",
+		"max_prompt_bytes", "max_prompt_action", "stream_keepalive_interval",
+		"session_idle_ttl", "session_oneshot_ttl", "session_cache_size",
 	}
 
 	for _, name := range expectedFields {
