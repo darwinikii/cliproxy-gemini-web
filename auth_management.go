@@ -41,9 +41,9 @@ type hostConfigSummary struct {
 }
 
 type authParseRequest struct {
-	Provider string          `json:"Provider"`
-	FileName string          `json:"FileName"`
-	RawJSON  []byte          `json:"RawJSON"`
+	Provider string            `json:"Provider"`
+	FileName string            `json:"FileName"`
+	RawJSON  []byte            `json:"RawJSON"`
 	Host     hostConfigSummary `json:"Host"`
 }
 
@@ -53,7 +53,7 @@ type authParseResponse struct {
 }
 
 type authRefreshRequest struct {
-	StorageJSON []byte       `json:"StorageJSON"`
+	StorageJSON []byte         `json:"StorageJSON"`
 	Metadata    map[string]any `json:"Metadata"`
 }
 
@@ -155,13 +155,13 @@ func parseGeminiWebAuth(req authParseRequest) authParseResponse {
 	return authParseResponse{
 		Handled: true,
 		Auth: authData{
-			Provider:    providerID,
-			FileName:    req.FileName,
-			Label:       label,
-			Disabled:    disabled,
-			StorageJSON: raw,
-			Metadata:    metadata,
-			Attributes:  attributes,
+			Provider:         providerID,
+			FileName:         req.FileName,
+			Label:            label,
+			Disabled:         disabled,
+			StorageJSON:      raw,
+			Metadata:         metadata,
+			Attributes:       attributes,
 			NextRefreshAfter: time.Now().Add(24 * time.Hour).UTC(),
 		},
 	}
@@ -180,11 +180,11 @@ func refreshGeminiWebAuth(req authRefreshRequest) authRefreshResponse {
 	disabled, _ := meta["disabled"].(bool)
 
 	auth := authData{
-		Provider:    providerID,
-		Label:       label,
-		Disabled:    disabled,
-		StorageJSON: req.StorageJSON,
-		Metadata:    meta,
+		Provider:         providerID,
+		Label:            label,
+		Disabled:         disabled,
+		StorageJSON:      req.StorageJSON,
+		Metadata:         meta,
 		NextRefreshAfter: time.Now().Add(24 * time.Hour).UTC(),
 	}
 
@@ -251,16 +251,16 @@ func ensureAuthFile(configYAML []byte, cfg pluginConfig) {
 
 func writeGeminiWebAuthFile(path string, cfg pluginConfig) bool {
 	content := map[string]any{
-		"type":             providerID,
-		"email":            "gemini-web-user",
-		"label":            "Gemini Web",
-		"disabled":         false,
-		"anonymous":        cfg.AllowAnonymous && cfg.Cookies == "" && cfg.Secure1PSID == "",
-		"auth_user":        cfg.AuthUser,
-		"proxy":            cfg.Proxy,
-		"secure_1psid":     cfg.Secure1PSID,
-		"secure_1psidts":   cfg.Secure1PSIDTS,
-		"cookies":          cfg.Cookies,
+		"type":           providerID,
+		"email":          "gemini-web-user",
+		"label":          "Gemini Web",
+		"disabled":       false,
+		"anonymous":      cfg.AllowAnonymous && cfg.Cookies == "" && cfg.Secure1PSID == "",
+		"auth_user":      cfg.AuthUser,
+		"proxy":          cfg.Proxy,
+		"secure_1psid":   cfg.Secure1PSID,
+		"secure_1psidts": cfg.Secure1PSIDTS,
+		"cookies":        cfg.Cookies,
 	}
 	encoded, errMarshal := json.MarshalIndent(content, "", "  ")
 	if errMarshal != nil {

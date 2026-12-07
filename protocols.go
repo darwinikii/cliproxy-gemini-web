@@ -85,9 +85,9 @@ func decodeAnthropicRequest(raw []byte, defaultModel string) (chatCompletionRequ
 		return chatCompletionRequest{}, pError(errorCodeRequestScoped, "anthropic payload is empty", http.StatusBadRequest)
 	}
 	var req struct {
-		Model         string          `json:"model"`
-		System        json.RawMessage `json:"system,omitempty"`
-		Messages      []struct {
+		Model    string          `json:"model"`
+		System   json.RawMessage `json:"system,omitempty"`
+		Messages []struct {
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`

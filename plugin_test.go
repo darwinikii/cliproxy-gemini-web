@@ -143,23 +143,23 @@ func TestHandleMethodAuthIdentifier(t *testing.T) {
 
 func TestHandleMethodAuthParse(t *testing.T) {
 	authFile := map[string]any{
-		"type":             providerID,
-		"email":            "test@example.com",
-		"label":            "Test Account",
-		"disabled":         false,
-		"anonymous":        false,
-		"auth_user":        "2",
-		"proxy":            "http://proxy:8080",
-		"secure_1psid":     "psid123",
-		"secure_1psidts":   "psidts456",
-		"cookies":          "__Secure-1PSID=psid123; __Secure-1PSIDTS=psidts456",
+		"type":           providerID,
+		"email":          "test@example.com",
+		"label":          "Test Account",
+		"disabled":       false,
+		"anonymous":      false,
+		"auth_user":      "2",
+		"proxy":          "http://proxy:8080",
+		"secure_1psid":   "psid123",
+		"secure_1psidts": "psidts456",
+		"cookies":        "__Secure-1PSID=psid123; __Secure-1PSIDTS=psidts456",
 	}
 	authFileBytes, _ := json.Marshal(authFile)
 
 	request := map[string]any{
-		"provider":  providerID,
-		"FileName":  "gemini-web-test.json",
-		"RawJSON":   authFileBytes,
+		"provider": providerID,
+		"FileName": "gemini-web-test.json",
+		"RawJSON":  authFileBytes,
 		"Host": map[string]any{
 			"AuthDir": "/tmp/auth",
 		},
@@ -205,9 +205,9 @@ func TestHandleMethodAuthParseWrongType(t *testing.T) {
 	authFileBytes, _ := json.Marshal(authFile)
 
 	request := map[string]any{
-		"provider":  providerID,
-		"FileName":  "other.json",
-		"RawJSON":   authFileBytes,
+		"provider": providerID,
+		"FileName": "other.json",
+		"RawJSON":  authFileBytes,
 		"Host": map[string]any{
 			"AuthDir": "/tmp/auth",
 		},
@@ -239,10 +239,10 @@ func TestHandleMethodAuthParseWrongType(t *testing.T) {
 
 func TestHandleMethodAuthRefresh(t *testing.T) {
 	storage := map[string]any{
-		"type":      providerID,
-		"email":     "test@example.com",
-		"label":     "Test Account",
-		"disabled":  false,
+		"type":     providerID,
+		"email":    "test@example.com",
+		"label":    "Test Account",
+		"disabled": false,
 	}
 	storageBytes, _ := json.Marshal(storage)
 
@@ -487,19 +487,19 @@ func TestPluginRegistrationCapabilities(t *testing.T) {
 	caps := reg.Capabilities
 
 	expected := map[string]any{
-		"Scheduler":                  false,
-		"SchedulerAcrossPriorities":  false,
-		"RequestInterceptor":         false,
-		"ModelRegistrar":             true,
-		"ModelProvider":              true,
-		"ModelRouter":                true,
-		"Executor":                   true,
-		"ExecutorModelScope":         "oauth",
-		"ExecutorInputFormats":       []string{"chat-completions", "responses", "anthropic", "gemini"},
-		"ExecutorOutputFormats":      []string{"chat-completions", "responses", "anthropic", "gemini"},
-		"ManagementAPI":              true,
-		"QuotaProvider":              true,
-		"AuthProvider":               true,
+		"Scheduler":                 false,
+		"SchedulerAcrossPriorities": false,
+		"RequestInterceptor":        false,
+		"ModelRegistrar":            true,
+		"ModelProvider":             true,
+		"ModelRouter":               true,
+		"Executor":                  true,
+		"ExecutorModelScope":        "oauth",
+		"ExecutorInputFormats":      []string{"chat-completions", "responses", "anthropic", "gemini"},
+		"ExecutorOutputFormats":     []string{"chat-completions", "responses", "anthropic", "gemini"},
+		"ManagementAPI":             true,
+		"QuotaProvider":             true,
+		"AuthProvider":              true,
 	}
 
 	if caps.Scheduler != expected["Scheduler"] {

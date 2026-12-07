@@ -17,7 +17,7 @@ import (
 )
 
 var (
-	errStreamStalled   = errors.New("gemini stream stalled")
+	errStreamStalled    = errors.New("gemini stream stalled")
 	errGeminiErrorReply = errors.New("gemini replied with a canned error message")
 )
 
@@ -583,15 +583,15 @@ func extractUsageMetadata(payload []interface{}) map[string]int {
 }
 
 var (
-	citationMarkerRe     = regexp.MustCompile(`[ \t]*\[cite:[ \t]*\d+(?:[ \t]*,[ \t]*\d+)*\]`)
-	citeStartMarkerRe    = regexp.MustCompile(`[ \t]*\[cite_start\]`)
-	codeFenceArtifactRe  = regexp.MustCompile("^([ \t]*```[^\\s?]*)\\?(?:code_reference|code_stdout)(?:&[A-Za-z0-9_.=&%~-]*)?[ \t\r]*$")
-	cardContentURLRe     = regexp.MustCompile(`http://googleusercontent\.com/card_content/\d+`)
-	ctrl94Re             = regexp.MustCompile(`<ctrl94>thought`)
-	ctrl95Re             = regexp.MustCompile(`<ctrl95>`)
-	webImageTagRe        = regexp.MustCompile(`(?s)<Image\b[^>]*/>`)
-	webFollowUpTagRe     = regexp.MustCompile(`(?s)<FollowUp\b[^>]*/>`)
-	multiNewlineRe       = regexp.MustCompile("\n{3,}")
+	citationMarkerRe    = regexp.MustCompile(`[ \t]*\[cite:[ \t]*\d+(?:[ \t]*,[ \t]*\d+)*\]`)
+	citeStartMarkerRe   = regexp.MustCompile(`[ \t]*\[cite_start\]`)
+	codeFenceArtifactRe = regexp.MustCompile("^([ \t]*```[^\\s?]*)\\?(?:code_reference|code_stdout)(?:&[A-Za-z0-9_.=&%~-]*)?[ \t\r]*$")
+	cardContentURLRe    = regexp.MustCompile(`http://googleusercontent\.com/card_content/\d+`)
+	ctrl94Re            = regexp.MustCompile(`<ctrl94>thought`)
+	ctrl95Re            = regexp.MustCompile(`<ctrl95>`)
+	webImageTagRe       = regexp.MustCompile(`(?s)<Image\b[^>]*/>`)
+	webFollowUpTagRe    = regexp.MustCompile(`(?s)<FollowUp\b[^>]*/>`)
+	multiNewlineRe      = regexp.MustCompile("\n{3,}")
 )
 
 func cleanResponseText(text string) string {

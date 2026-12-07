@@ -9,10 +9,10 @@ import (
 
 func TestDecodeChatRequest(t *testing.T) {
 	tests := []struct {
-		name     string
-		input    string
-		wantErr  bool
-		check    func(*testing.T, chatCompletionRequest)
+		name    string
+		input   string
+		wantErr bool
+		check   func(*testing.T, chatCompletionRequest)
 	}{
 		{
 			name: "valid request",
@@ -367,10 +367,10 @@ func TestFencedToolCallPayloads(t *testing.T) {
 
 func TestTryUnmarshalToolCalls(t *testing.T) {
 	tests := []struct {
-		name     string
-		input    string
-		wantOK   bool
-		check    func(*testing.T, []toolCallCandidate)
+		name   string
+		input  string
+		wantOK bool
+		check  func(*testing.T, []toolCallCandidate)
 	}{
 		{
 			name:   "array of tool calls",
@@ -1033,34 +1033,34 @@ func TestBuildOpenAIStreamChunk(t *testing.T) {
 
 func TestEstimateTokens(t *testing.T) {
 	tests := []struct {
-		name       string
-		text       string
-		minTokens  int
-		maxTokens  int
+		name      string
+		text      string
+		minTokens int
+		maxTokens int
 	}{
 		{
-			name:       "ASCII text",
-			text:       "Hello world",
-			minTokens:  2,
-			maxTokens:  4,
+			name:      "ASCII text",
+			text:      "Hello world",
+			minTokens: 2,
+			maxTokens: 4,
 		},
 		{
-			name:       "CJK text",
-			text:       "\u4f60\u597d\u4e16\u754c",
-			minTokens:  4,
-			maxTokens:  4,
+			name:      "CJK text",
+			text:      "\u4f60\u597d\u4e16\u754c",
+			minTokens: 4,
+			maxTokens: 4,
 		},
 		{
-			name:       "mixed",
-			text:       "Hello \u4e16\u754c",
-			minTokens:  3,
-			maxTokens:  5,
+			name:      "mixed",
+			text:      "Hello \u4e16\u754c",
+			minTokens: 3,
+			maxTokens: 5,
 		},
 		{
-			name:       "empty",
-			text:       "",
-			minTokens:  0,
-			maxTokens:  0,
+			name:      "empty",
+			text:      "",
+			minTokens: 0,
+			maxTokens: 0,
 		},
 	}
 

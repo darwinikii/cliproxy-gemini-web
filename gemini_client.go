@@ -26,7 +26,7 @@ const (
 	EndpointRotateCookies = "https://accounts.google.com/RotateCookies"
 	EndpointUpload        = "https://content-push.googleapis.com/upload"
 
-	uploadTimeout       = 2 * time.Minute
+	uploadTimeout = 2 * time.Minute
 
 	defaultRefreshIntervalMinutes = 1440
 	minRefreshIntervalMinutes     = 10
@@ -103,12 +103,12 @@ type Client struct {
 	lastUsageInfo          *GeminiUsageInfo
 	lastUsageAt            time.Time
 
-	autoRefresh      bool
-	refreshInterval  time.Duration
-	stopRefresh      chan struct{}
-	maxRetries       int
-	cachedModels     []geminiModel
-	defaultTemporary bool
+	autoRefresh          bool
+	refreshInterval      time.Duration
+	stopRefresh          chan struct{}
+	maxRetries           int
+	cachedModels         []geminiModel
+	defaultTemporary     bool
 	firstResponseTimeout time.Duration
 	streamIdleTimeout    time.Duration
 	errorReplies         []string
@@ -124,11 +124,11 @@ type Client struct {
 	sessionFileMu         sync.Mutex
 	closeOnce             sync.Once
 
-	baseInitURL       string
-	baseGenerateURL   string
-	baseBatchExecURL  string
-	baseRotateURL     string
-	baseUploadURL     string
+	baseInitURL      string
+	baseGenerateURL  string
+	baseBatchExecURL string
+	baseRotateURL    string
+	baseUploadURL    string
 }
 
 func NewClient(cfg pluginConfig, anonymous bool) (*Client, error) {
@@ -1266,14 +1266,14 @@ func (c *Client) saveLiveSession() {
 
 	session := map[string]string{
 		"__Secure-1PSID": psid,
-		"cookieHeader":     cookieHeader,
-		"at":               at,
-		"pushID":           pushID,
-		"buildLabel":       buildLabel,
-		"sessionID":        sessionID,
-		"language":         language,
-		"generationID":     generationID,
-		"updated_at":       time.Now().UTC().Format(time.RFC3339),
+		"cookieHeader":   cookieHeader,
+		"at":             at,
+		"pushID":         pushID,
+		"buildLabel":     buildLabel,
+		"sessionID":      sessionID,
+		"language":       language,
+		"generationID":   generationID,
+		"updated_at":     time.Now().UTC().Format(time.RFC3339),
 	}
 
 	encoded, _ := json.MarshalIndent(session, "", "  ")

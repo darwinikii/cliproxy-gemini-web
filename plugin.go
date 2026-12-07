@@ -371,8 +371,8 @@ type streamEmitRequest struct {
 }
 
 type streamCloseRequest struct {
-	StreamID    string        `json:"stream_id"`
-	Error       string        `json:"error,omitempty"`
+	StreamID    string         `json:"stream_id"`
+	Error       string         `json:"error,omitempty"`
 	ErrorDetail *envelopeError `json:"error_detail,omitempty"`
 }
 

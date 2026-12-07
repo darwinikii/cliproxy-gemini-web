@@ -22,21 +22,21 @@ const (
 var pluginVersion = "0.1.0"
 
 type pluginConfig struct {
-	Cookies                string
-	Secure1PSID            string
-	Secure1PSIDTS          string
-	AuthUser               string
-	AllowAnonymous         bool
-	TemporaryChats         bool
-	SaveHistory            bool
-	RefreshIntervalMinutes int
-	MaxRetries             int
-	FirstResponseTimeout   string
-	StreamIdleTimeout      string
-	RequestTimeout         string
-	Proxy                  string
-	DefaultModel           string
-	ReasoningEffort        string
+	Cookies                 string
+	Secure1PSID             string
+	Secure1PSIDTS           string
+	AuthUser                string
+	AllowAnonymous          bool
+	TemporaryChats          bool
+	SaveHistory             bool
+	RefreshIntervalMinutes  int
+	MaxRetries              int
+	FirstResponseTimeout    string
+	StreamIdleTimeout       string
+	RequestTimeout          string
+	Proxy                   string
+	DefaultModel            string
+	ReasoningEffort         string
 	GeminiBL                string
 	CookieCacheDir          string
 	ErrorReplies            []string

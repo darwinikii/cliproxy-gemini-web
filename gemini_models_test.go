@@ -202,8 +202,8 @@ func TestAnonymousModels(t *testing.T) {
 
 func TestThinkingLevelMapping(t *testing.T) {
 	tests := []struct {
-		effort     string
-		expected   int
+		effort   string
+		expected int
 	}{
 		{"low", 1},
 		{"minimal", 1},
@@ -268,30 +268,30 @@ func TestGeminiModelNames(t *testing.T) {
 func TestResolveGeminiModel(t *testing.T) {
 	models := []geminiModel{
 		{
-			ModelInfo: ModelInfo{ID: "gemini-1.5-pro", DisplayName: "Gemini 1.5 Pro"},
-			ModelID:   "gemini-1.5-pro",
+			ModelInfo:   ModelInfo{ID: "gemini-1.5-pro", DisplayName: "Gemini 1.5 Pro"},
+			ModelID:     "gemini-1.5-pro",
 			ModelNumber: 3,
-			Aliases:   []string{"gemini-1.5-pro", "gemini-pro"},
+			Aliases:     []string{"gemini-1.5-pro", "gemini-pro"},
 		},
 		{
-			ModelInfo: ModelInfo{ID: "gemini-1.5-flash", DisplayName: "Gemini 1.5 Flash"},
-			ModelID:   "gemini-1.5-flash",
+			ModelInfo:   ModelInfo{ID: "gemini-1.5-flash", DisplayName: "Gemini 1.5 Flash"},
+			ModelID:     "gemini-1.5-flash",
 			ModelNumber: 1,
-			Aliases:   []string{"gemini-1.5-flash", "gemini-flash"},
+			Aliases:     []string{"gemini-1.5-flash", "gemini-flash"},
 		},
 		{
-			ModelInfo: ModelInfo{ID: "gemini-auto", DisplayName: "Auto"},
-			ModelID:   "gemini-auto",
+			ModelInfo:   ModelInfo{ID: "gemini-auto", DisplayName: "Auto"},
+			ModelID:     "gemini-auto",
 			ModelNumber: 4,
-			Aliases:   []string{"gemini-auto"},
+			Aliases:     []string{"gemini-auto"},
 		},
 	}
 
 	tests := []struct {
-		name       string
-		requested  string
-		wantID     string
-		wantErr    bool
+		name      string
+		requested string
+		wantID    string
+		wantErr   bool
 	}{
 		{"exact match", "gemini-1.5-pro", "gemini-1.5-pro", false},
 		{"alias match", "gemini-pro", "gemini-1.5-pro", false},
@@ -417,11 +417,11 @@ func TestParseGeminiModelsReportDisplayFields(t *testing.T) {
 
 func TestGeminiAccountCapacity(t *testing.T) {
 	tests := []struct {
-		name       string
-		tiers      []any
+		name         string
+		tiers        []any
 		capabilities []any
-		wantCap    int
-		wantField  int
+		wantCap      int
+		wantField    int
 	}{
 		{"tier 21", []any{21}, nil, 1, 13},
 		{"tier 22", []any{22}, nil, 2, 13},

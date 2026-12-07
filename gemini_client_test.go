@@ -76,7 +76,7 @@ window.WIZ_global_data = {
 		case "/_/BardChatUi/data/batchexecute":
 			if r.URL.Query().Get("rpcids") == "otAQ7b" {
 				response := `)]}'
-[[["wrb.fr","otAQ7b","[[[1,2,3,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[[\"gemini-1.5-pro\",\"Pro\",\"Gemini 1.5 Pro\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,3]]]],[[16,19],[106]]]]","generic"]]]`
+[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"gemini-1.5-pro\",\"Pro\",\"Gemini 1.5 Pro\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,3]],null,[106]]",null,null,null,"generic"]]]`
 				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 				w.WriteHeader(http.StatusOK)
 				w.Write([]byte(response))
@@ -178,7 +178,7 @@ window.WIZ_global_data = {
 		case "/_/BardChatUi/data/batchexecute":
 			if r.URL.Query().Get("rpcids") == "otAQ7b" {
 				response := `)]}'
-[[["wrb.fr","otAQ7b","[[[1,2,3,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[[\"gemini-1.5-pro\",\"Pro\",\"Gemini 1.5 Pro\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,3]]]],[[16,19],[106]]]]","generic"]]]`
+[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"gemini-1.5-pro\",\"Pro\",\"Gemini 1.5 Pro\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,3]],null,[106]]",null,null,null,"generic"]]]`
 				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 				w.WriteHeader(http.StatusOK)
 				w.Write([]byte(response))

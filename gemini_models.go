@@ -33,7 +33,7 @@ var (
 )
 
 type ModelSelectionError struct {
-	Message    string
+	Message     string
 	Unavailable bool
 }
 
@@ -513,7 +513,7 @@ func resolveAnonymousModel(requested string, defaultModel string) (string, int, 
 		}
 	}
 	requested = strings.TrimPrefix(requested, "gemini-web/")
-	
+
 	// Map suffix to think override
 	if strings.HasSuffix(requested, ":high") || strings.HasSuffix(requested, "(high)") {
 		thinkOverride = 2
@@ -531,7 +531,7 @@ func resolveAnonymousModel(requested string, defaultModel string) (string, int, 
 		requested = strings.TrimSuffix(requested, ":low")
 		requested = strings.TrimSuffix(requested, "(low)")
 	}
-	
+
 	requested = strings.TrimSuffix(requested, ":low")
 	requested = strings.TrimSuffix(requested, ":medium")
 	requested = strings.TrimSuffix(requested, ":high")

@@ -29,10 +29,10 @@ func TestScanFrames(t *testing.T) {
 
 func TestInspectFrameLine(t *testing.T) {
 	tests := []struct {
-		name     string
-		line     string
-		wantErr  bool
-		check    func(*testing.T, *streamSignals)
+		name    string
+		line    string
+		wantErr bool
+		check   func(*testing.T, *streamSignals)
 	}{
 		{
 			name: "end frame",
@@ -76,9 +76,9 @@ func TestInspectFrameLine(t *testing.T) {
 
 func TestExtractBardError(t *testing.T) {
 	tests := []struct {
-		name     string
-		payload  []interface{}
-		wantErr  string
+		name    string
+		payload []interface{}
+		wantErr string
 	}{
 		{
 			name: "has error code in payload[2][7]",
@@ -200,7 +200,7 @@ func TestExtractGeneratedImages(t *testing.T) {
 							[]interface{}{ // imageNode[0]
 								nil, nil, nil,
 								"https://example.com/img1.png", // imageNode[0][3] = URL
-								"Image Title", // imageNode[0][4] = title (optional)
+								"Image Title",                  // imageNode[0][4] = title (optional)
 							},
 						},
 					},
@@ -460,8 +460,8 @@ func TestBuildGenerateInner(t *testing.T) {
 
 func TestBuildGeminiModelHeaders(t *testing.T) {
 	model := geminiModel{
-		ModelNumber: 1,
-		Capacity:    1,
+		ModelNumber:   1,
+		Capacity:      1,
 		CapacityField: 12,
 	}
 	headers, err := buildGeminiModelHeaders(model, "req-123", "gen-456", 4)
