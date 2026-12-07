@@ -1,32 +1,31 @@
 # cliproxy-gemini-web
 
-CLIProxyAPI dynamic-library plugin for **Gemini Web** (gemini.google.com). Implements the full CLIProxyAPI v6 C-ABI with zero external Go dependencies.
+CLIProxyAPI dynamic-library plugin for **Gemini Web** (gemini.google.com). Implements the full CLIProxyAPI v6 C-ABI with Chrome TLS/HTTP2 fingerprint emulation, multi-protocol support, real quota tracking, and session affinity.
 
 ## Features
 
-- **OpenAI Chat Completions API** - Full compatibility with `/v1/chat/completions`
-- **Streaming Support** - True incremental streaming via `host.stream.emit`/`host.stream.close`
-- **Tool Calling** - Client-side tool calling via ````tool_calls```` fence format
-- **Multimodal** - Image upload (base64 data URLs and HTTP URLs) via Gemini Web resumable upload
+- **Multi-Protocol Support** - Compatible with OpenAI Chat Completions (`/v1/chat/completions`), Anthropic Messages (`/v1/messages`), OpenAI Responses (`/v1/responses`), and Google Gemini Native formats
+- **Chrome TLS/HTTP2 Emulation** - uTLS `HelloChrome_Auto` + HTTP/2 fingerprint transport with HTTP/SOCKS5 proxy support
+- **Streaming & Keepalive** - True incremental streaming via `host.stream.emit`/`host.stream.close` with configurable SSE `: keepalive` for buffered tool turns
+- **Client-Side Tool Calling** - Anthropic `<function_calls>` / `<invoke>` / `<parameter>` protocol with strict JSON schema validation (plus `[Call:...]` and JSON fence fallbacks)
+- **Session Affinity & Recovery** - Per-session tool-schema declaration hashing, dual TTLs (agent vs. one-shot), empty-response retry recovery, and smart middle-message prompt trimming (`max_prompt_action: trim`)
+- **Real Quota Tracking** - `jSf9Qc` `batchexecute` RPC and `/usage` HTML fallback for 5-hour & weekly quota windows
+- **Multimodal** - Image upload (base64 data URLs and HTTP URLs) plus generated image URL extraction
 - **Thinking/Reasoning** - Configurable thinking levels (low/medium/high) via `reasoning_effort`
-- **Multi-Account** - Thread-safe client pool keyed by cookie fingerprint for CLIProxyAPI credential rotation
-- **Anonymous Mode** - Static `MODE_CATEGORY` models without authentication
-- **Cookie Management** - Automatic `__Secure-1PSIDTS` rotation via Google's RotateCookies endpoint
-- **Management API** - Status, accounts, and cookie update endpoints
-- **Auth Provider** - `type: "gemini-web"` auth files with auto-discovery
+- **Multi-Account & Management UI** - Thread-safe client pool with CPA-native accounts panel, cookie rotation (`__Secure-1PSIDTS`), and `gemini-web-status` CLI flag
 
 ## Installation
 
 ### Pre-built Binaries
 
-Download the latest release for your platform from [GitHub Releases](https://github.com/ddevr/cliproxy-gemini-web/releases).
+Download the latest release for your platform (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`) from [GitHub Releases](https://github.com/darwinikii/cliproxy-gemini-web/releases).
 
 ### Build from Source
 
 Requires Go 1.23+ and a C compiler (gcc/clang):
 
 ```bash
-git clone https://github.com/ddevr/cliproxy-gemini-web
+git clone https://github.com/darwinikii/cliproxy-gemini-web
 cd cliproxy-gemini-web
 make build
 # Produces cliproxy-gemini-web.so (Linux), .dylib (macOS), or .dll (Windows)
@@ -96,8 +95,20 @@ plugins:
       # Fallback build label for anonymous mode
       gemini_bl: "boq_assistant-bard-web-server_20260716.08_p0"
 
-      # Optional directory to cache rotated cookies
+      # Optional directory to cache rotated cookies and sessions
       cookie_cache_dir: ""
+
+      # Prompt size budget in bytes (0 disables) and action ("trim" or "error")
+      max_prompt_bytes: 180000
+      max_prompt_action: "trim"
+
+      # SSE keepalive interval during buffered tool-call streams ("0s" disables)
+      stream_keepalive_interval: "15s"
+
+      # Session cache TTLs and capacity
+      session_idle_ttl: "6h"
+      session_oneshot_ttl: "30m"
+      session_cache_size: 512
 ```
 
 ### Cookie Extraction
