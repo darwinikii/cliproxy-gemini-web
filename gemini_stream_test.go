@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -513,5 +514,115 @@ func TestCleanResponseTextElicitations(t *testing.T) {
 				t.Errorf("cleanResponseText() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+type streamMockRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f streamMockRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestExecuteGeminiStreamSkipsCannedErrorBeforeReplacement(t *testing.T) {
+	makeFrame := func(text string) string {
+		payload := []interface{}{
+			nil,
+			[]interface{}{"c_1", "r_1"},
+			nil,
+			nil,
+			[]interface{}{
+				[]interface{}{"rc_1", []interface{}{text}},
+			},
+		}
+		payloadBytes, _ := json.Marshal(payload)
+		frame := []interface{}{
+			[]interface{}{"wrb.fr", nil, string(payloadBytes)},
+		}
+		frameBytes, _ := json.Marshal(frame)
+		return string(frameBytes) + "\n"
+	}
+
+	cannedErr := "I seem to be encountering an error. Can I try something else for you?"
+	replacement := "Mevcut terminal çıktısına göre tüm servisler çalışıyor."
+	mockBody := ")]}'\n" +
+		makeFrame(cannedErr) +
+		makeFrame(replacement) +
+		"[[\"e\",4,null,null,123]]\n"
+
+	client := &Client{
+		at:           "test-at",
+		buildLabel:   "test-bl",
+		sessionID:    "test-sid",
+		language:     "en",
+		errorReplies: defaultErrorReplies,
+		httpClient: &http.Client{
+			Transport: streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(mockBody)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	}
+
+	var emitted strings.Builder
+	model := geminiModel{ModelNumber: 2, Capacity: 1, CapacityField: 12}
+	finalText, _, _, _, _, _, _, err := executeGeminiStream(
+		context.Background(),
+		client,
+		"test prompt",
+		model,
+		0,
+		nil,
+		nil,
+		false,
+		nil,
+		func(contentDelta, reasoningDelta string) {
+			emitted.WriteString(contentDelta)
+		},
+	)
+	if err != nil {
+		t.Fatalf("executeGeminiStream unexpected error: %v", err)
+	}
+	if strings.Contains(emitted.String(), "encountering an error") {
+		t.Errorf("onDelta should never receive canned error reply, got: %q", emitted.String())
+	}
+	if emitted.String() != replacement {
+		t.Errorf("emitted = %q, want %q", emitted.String(), replacement)
+	}
+	if finalText != replacement {
+		t.Errorf("finalText = %q, want %q", finalText, replacement)
+	}
+
+	// Stream containing ONLY the canned error reply should return errGeminiErrorReply
+	errorOnlyBody := ")]}'\n" + makeFrame(cannedErr) + "[[\"e\",4,null,null,123]]\n"
+	client.httpClient.Transport = streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(errorOnlyBody)),
+			Header:     make(http.Header),
+		}, nil
+	})
+	emitted.Reset()
+	_, _, _, _, _, _, _, errOnly := executeGeminiStream(
+		context.Background(),
+		client,
+		"test prompt",
+		model,
+		0,
+		nil,
+		nil,
+		false,
+		nil,
+		func(contentDelta, reasoningDelta string) {
+			emitted.WriteString(contentDelta)
+		},
+	)
+	if !errors.Is(errOnly, errGeminiErrorReply) {
+		t.Errorf("expected errGeminiErrorReply for error-only stream, got: %v", errOnly)
+	}
+	if emitted.Len() != 0 {
+		t.Errorf("expected no deltas emitted for error-only stream, got: %q", emitted.String())
 	}
 }

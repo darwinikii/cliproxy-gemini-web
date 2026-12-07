@@ -826,6 +826,9 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	if language == "" {
 		language = "en"
 	}
+	if len(errorReplies) == 0 {
+		errorReplies = defaultErrorReplies
+	}
 
 	requestID := strings.ToUpper(generateUUID())
 	inner := buildGenerateInner(prompt, files, model.ModelNumber, language, requestID, temporary)
@@ -905,6 +908,7 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	var fullText strings.Builder
 	var fullReasoning strings.Builder
 	var lastRawText string
+	var hadErrorReply bool
 	var reasoningLabels []string
 	var images []map[string]any
 	var generatedImageURLs []string
@@ -980,7 +984,9 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 
 				if text, _ := extractTextFromPayload(payload); text != "" {
 					cleaned := cleanResponseText(text)
-					if strings.HasPrefix(cleaned, lastRawText) {
+					if isErrorReply(cleaned, errorReplies) {
+						hadErrorReply = true
+					} else if strings.HasPrefix(cleaned, lastRawText) {
 						delta := cleaned[len(lastRawText):]
 						lastRawText = cleaned
 						if delta != "" {
@@ -1039,12 +1045,16 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 							if err := json.Unmarshal([]byte(payloadStr), &payload); err == nil {
 								if text, _ := extractTextFromPayload(payload); text != "" {
 									cleaned := cleanResponseText(text)
-									if strings.HasPrefix(cleaned, lastRawText) {
+									if isErrorReply(cleaned, errorReplies) {
+										hadErrorReply = true
+									} else if strings.HasPrefix(cleaned, lastRawText) {
 										delta := cleaned[len(lastRawText):]
 										lastRawText = cleaned
 										if delta != "" {
 											onDelta(delta, "")
 										}
+									} else if len(cleaned) > len(lastRawText) {
+										lastRawText = cleaned
 									}
 								}
 								if c, r, rc := extractConversationMetadata(payload); c != "" || r != "" || rc != "" {
@@ -1084,7 +1094,7 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	}
 	finalReasoning := strings.TrimSpace(fullReasoning.String())
 
-	if isErrorReply(finalText, errorReplies) {
+	if isErrorReply(finalText, errorReplies) || (finalText == "" && hadErrorReply) {
 		return "", "", nil, nil, "", "", "", errGeminiErrorReply
 	}
 

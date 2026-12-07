@@ -1351,15 +1351,19 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 
 	// Handle tool calls in streaming mode
 	var toolCalls []openAIToolCall
-	finalAssistantContent := streamText
+	bufferedText := streamText
+	if strings.TrimSpace(bufferedText) == "" {
+		bufferedText = contentBuffer.String()
+	}
+	finalAssistantContent := bufferedText
 	tcMode, _ := parseToolChoice(chatReq.ToolChoice)
 	if hasTools && tcMode != "none" {
 		var cleanedContent string
-		toolCalls, cleanedContent, _ = parseToolCallsWithSchema(contentBuffer.String(), chatReq.Tools)
+		toolCalls, cleanedContent, _ = parseToolCallsWithSchema(bufferedText, chatReq.Tools)
 		if len(toolCalls) > 0 {
 			finalAssistantContent = cleanedContent
 		} else {
-			finalAssistantContent = applyStopSequences(contentBuffer.String(), chatReq.Stop)
+			finalAssistantContent = applyStopSequences(bufferedText, chatReq.Stop)
 		}
 	} else {
 		finalAssistantContent = applyStopSequences(finalAssistantContent, chatReq.Stop)
@@ -1452,9 +1456,9 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			}
 			_, _ = callHost(methodHostStreamEmit, emitReq)
 		} else {
-			// No tool calls found - emit buffered content
-			if contentBuffer.Len() > 0 {
-				contentChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, contentBuffer.String(), "", conversationID, nil, "", false, streamCreated)
+			// No tool calls found - emit final cleaned content
+			if finalAssistantContent != "" {
+				contentChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, finalAssistantContent, "", conversationID, nil, "", false, streamCreated)
 				emitReq := streamEmitRequest{
 					StreamID: streamID,
 					Payload:  []byte("data: " + string(contentChunk) + "\n\n"),
