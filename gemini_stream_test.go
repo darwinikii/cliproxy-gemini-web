@@ -408,9 +408,10 @@ func TestReadGenerateStreamBardError(t *testing.T) {
 	// Use the same format as TestReadGenerateStream: 3-element frame with payload string
 	// Payload structure: [null, null, {"7": [errorCode]}]
 	mockData := `)]}'
-["wrb.fr", "otAQ7b", "[[null,null,{\"7\":[456]}]]\n"
+["wrb.fr", "otAQ7b", "[null,null,{\"7\":[456]}]"]
 )]}'
-["e", "otAQ7b", "end"]\n`
+["e", "otAQ7b", "end"]
+`
 
 	body := io.NopCloser(bytes.NewReader([]byte(mockData)))
 	ctx := context.Background()
