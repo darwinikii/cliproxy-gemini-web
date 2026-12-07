@@ -31,28 +31,21 @@ jobs:
     name: Build linux/${{ matrix.goarch }}
     needs: test
     timeout-minutes: 15
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goarch: amd64
-            cc: ""
-            extra_apt: ""
-          - goarch: arm64
-            cc: aarch64-linux-gnu-gcc
-            extra_apt: gcc-aarch64-linux-gnu
+          - os: ubuntu-latest
+            goarch: amd64
+          - os: ubuntu-24.04-arm
+            goarch: arm64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23.x"
           cache: false
-      - name: Install cross-compiler
-        if: matrix.extra_apt != ''
-        run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${{ matrix.extra_apt }}
       - name: Build and package
         shell: bash
         run: |
@@ -61,9 +54,6 @@ jobs:
           mkdir -p dist
           LIB_NAME="${PLUGIN_ID}.so"
           ARCHIVE_NAME="${PLUGIN_ID}_${VERSION}_linux_${{ matrix.goarch }}.zip"
-          if [ -n "${{ matrix.cc }}" ]; then
-            export CC="${{ matrix.cc }}"
-          fi
           if [ "${{ matrix.goarch }}" = "amd64" ]; then
             export GOAMD64=v1 CGO_CFLAGS="-march=x86-64"
           else
@@ -74,9 +64,7 @@ jobs:
             -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
             -o "dist/${LIB_NAME}" .
           rm -f dist/*.h
-          if [ "$(go env GOARCH)" = "${{ matrix.goarch }}" ]; then
-            python3 scripts/abi_smoke.py "dist/${LIB_NAME}"
-          fi
+          python3 scripts/abi_smoke.py "dist/${LIB_NAME}"
           go run scripts/package-release.go \
             -library "dist/${LIB_NAME}" \
             -archive "dist/${ARCHIVE_NAME}" \
