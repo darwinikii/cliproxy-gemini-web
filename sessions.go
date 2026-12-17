@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +26,11 @@ type convSessionEntry struct {
 	ToolsHash string    `json:"tools_hash,omitempty"`
 	HasTools  bool      `json:"has_tools,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type evictedSession struct {
+	ClientKey string
+	CID       string
 }
 
 type persistedSessionStore struct {
@@ -69,18 +75,31 @@ func sessionMaxEntries(cfg pluginConfig) int {
 
 func evictSessionCacheLocked(now time.Time, cfg pluginConfig, targetMax int) bool {
 	changed := false
+	var evicted []evictedSession
+
+	// Evict expired entries from convSessionCache
 	for k, v := range convSessionCache {
 		if now.Sub(v.UpdatedAt) > entryTTL(v, cfg) {
+			if cfg.AutoDeleteExpiredSessions && v.CID != "" && v.ClientKey != "" {
+				evicted = append(evicted, evictedSession{ClientKey: v.ClientKey, CID: v.CID})
+			}
 			delete(convSessionCache, k)
 			changed = true
 		}
 	}
+
+	// Evict expired entries from emptyRetryCache
 	emptyTTL := parseSessionDuration(cfg.SessionIdleTTL, convSessionIdleTTL)
 	for k, v := range emptyRetryCache {
 		if now.Sub(v.UpdatedAt) > emptyTTL {
+			if cfg.AutoDeleteExpiredSessions && v.CID != "" && v.ClientKey != "" {
+				evicted = append(evicted, evictedSession{ClientKey: v.ClientKey, CID: v.CID})
+			}
 			delete(emptyRetryCache, k)
 		}
 	}
+
+	// LRU/oneshot-first eviction when over capacity
 	for len(convSessionCache) > targetMax {
 		var oldestOneshotKey string
 		var oldestOneshotTime time.Time
@@ -106,9 +125,20 @@ func evictSessionCacheLocked(now time.Time, cfg pluginConfig, targetMax int) boo
 		if evictKey == "" {
 			break
 		}
+		if cfg.AutoDeleteExpiredSessions {
+			if entry, ok := convSessionCache[evictKey]; ok && entry.CID != "" && entry.ClientKey != "" {
+				evicted = append(evicted, evictedSession{ClientKey: entry.ClientKey, CID: entry.CID})
+			}
+		}
 		delete(convSessionCache, evictKey)
 		changed = true
 	}
+
+	// Schedule async deletion of evicted conversations (outside the lock)
+	if len(evicted) > 0 {
+		go scheduleEvictedSessionDeletions(evicted)
+	}
+
 	return changed
 }
 
@@ -120,6 +150,19 @@ func enforceSessionCacheLimit(cfg pluginConfig) {
 	}
 	if evictSessionCacheLocked(time.Now(), cfg, sessionMaxEntries(cfg)) {
 		saveSessionsLocked()
+	}
+}
+
+func scheduleEvictedSessionDeletions(evicted []evictedSession) {
+	clients := getAllClients()
+	for _, es := range evicted {
+		client, ok := clients[es.ClientKey]
+		if !ok || client == nil || client.anonymous {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = client.DeleteConversation(ctx, es.CID)
+		cancel()
 	}
 }
 
@@ -233,7 +276,6 @@ func normalizeSessionModelKey(requested, defaultModel string) string {
 }
 
 type canonicalToolCall struct {
-	ID       string                    `json:"id"`
 	Type     string                    `json:"type"`
 	Function canonicalToolCallFunction `json:"function"`
 }
@@ -277,7 +319,6 @@ func canonicalizeToolCalls(raw json.RawMessage) string {
 			typ = "function"
 		}
 		canon[i] = canonicalToolCall{
-			ID:   strings.TrimSpace(tc.ID),
 			Type: typ,
 			Function: canonicalToolCallFunction{
 				Name:      strings.TrimSpace(tc.Function.Name),

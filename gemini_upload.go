@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,15 +39,48 @@ func (c *Client) uploadRequestFiles(ctx context.Context, files []uploadInput, co
 		return nil, nil
 	}
 
-	out := make([]uploadedFile, 0, len(files))
-	for _, file := range files {
-		uploaded, err := c.uploadFile(ctx, file.Name, file.MimeType, file.Data, cookieHdr)
+	// For single file, upload directly without goroutine overhead
+	if len(files) == 1 {
+		uploaded, err := c.uploadFile(ctx, files[0].Name, files[0].MimeType, files[0].Data, cookieHdr)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, uploaded)
+		return []uploadedFile{uploaded}, nil
 	}
-	return out, nil
+
+	// Parallel upload with semaphore (max 4 concurrent uploads) preserving order
+	const maxConcurrent = 4
+	sem := make(chan struct{}, maxConcurrent)
+	results := make([]uploadedFile, len(files))
+	errs := make([]error, len(files))
+	var wg sync.WaitGroup
+
+	for i, file := range files {
+		wg.Add(1)
+		sem <- struct{}{} // acquire semaphore
+		go func(idx int, f uploadInput) {
+			defer wg.Done()
+			defer func() { <-sem }() // release semaphore
+
+			uploaded, err := c.uploadFile(ctx, f.Name, f.MimeType, f.Data, cookieHdr)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			results[idx] = uploaded
+		}(i, file)
+	}
+
+	wg.Wait()
+
+	// Return first non-nil error if any upload failed
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return results, nil
 }
 
 type uploadInput struct {
@@ -152,7 +186,7 @@ func (c *Client) uploadHeaders(cookieHdr string, size int) http.Header {
 	headers.Set("X-Goog-Upload-Header-Content-Length", strconv.Itoa(size))
 	headers.Set("X-Goog-Upload-Protocol", "resumable")
 	headers.Set("X-Tenant-Id", "bard-storage")
-	headers.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	headers.Set("User-Agent", DefaultHeaders["User-Agent"])
 	if cookieHdr != "" {
 		headers.Set("Cookie", cookieHdr)
 	}
@@ -284,36 +318,139 @@ func (c *Client) extractImageURLsFromMessages(ctx context.Context, messages []ch
 		}
 		for _, block := range content {
 			kind, _ := block["type"].(string)
-			if kind != "image_url" && kind != "input_image" && kind != "image" {
+			// Support image, file, document, and input_file block types
+			if kind != "image_url" && kind != "input_image" && kind != "image" &&
+				kind != "file" && kind != "input_file" && kind != "document" {
 				continue
 			}
-			imgURL := ""
-			if imgMap, ok := block["image_url"].(map[string]any); ok {
-				imgURL, _ = imgMap["url"].(string)
-			} else if srcMap, ok := block["source"].(map[string]any); ok {
-				if b64Data, ok := srcMap["data"].(string); ok {
-					mediaType, _ := srcMap["media_type"].(string)
+
+			var (
+				imgURL   string
+				name     string
+				mimeType string
+				data     []byte
+			)
+
+			// Extract name if provided
+			if n, ok := block["name"].(string); ok && n != "" {
+				name = n
+			}
+
+			// Handle different block structures
+			switch kind {
+			case "image_url":
+				if imgMap, ok := block["image_url"].(map[string]any); ok {
+					imgURL, _ = imgMap["url"].(string)
+				}
+			case "input_image", "image":
+				if srcMap, ok := block["source"].(map[string]any); ok {
+					if b64Data, ok := srcMap["data"].(string); ok {
+						mediaType, _ := srcMap["media_type"].(string)
+						if mediaType == "" {
+							mediaType = "image/png"
+						}
+						imgURL = fmt.Sprintf("data:%s;base64,%s", mediaType, b64Data)
+					}
+				} else if strURL, ok := block["url"].(string); ok {
+					imgURL = strURL
+				}
+			case "file", "input_file":
+				// OpenAI-style file block: file_data, filename, mime_type or file_url/url
+				if fileMap, ok := block["file"].(map[string]any); ok {
+					if b64Data, ok := fileMap["file_data"].(string); ok {
+						mediaType, _ := fileMap["mime_type"].(string)
+						if mediaType == "" {
+							mediaType = "application/octet-stream"
+						}
+						imgURL = fmt.Sprintf("data:%s;base64,%s", mediaType, b64Data)
+						if fn, ok := fileMap["filename"].(string); ok && fn != "" {
+							name = fn
+						}
+					} else if fileURL, ok := fileMap["file_url"].(string); ok {
+						imgURL = fileURL
+						if fn, ok := fileMap["filename"].(string); ok && fn != "" {
+							name = fn
+						}
+					} else if fileURL, ok := fileMap["url"].(string); ok {
+						imgURL = fileURL
+						if fn, ok := fileMap["filename"].(string); ok && fn != "" {
+							name = fn
+						}
+					}
+				} else if b64Data, ok := block["file_data"].(string); ok {
+					mediaType, _ := block["mime_type"].(string)
 					if mediaType == "" {
-						mediaType = "image/png"
+						mediaType = "application/octet-stream"
 					}
 					imgURL = fmt.Sprintf("data:%s;base64,%s", mediaType, b64Data)
+					if fn, ok := block["filename"].(string); ok && fn != "" {
+						name = fn
+					}
+				} else if fileURL, ok := block["file_url"].(string); ok {
+					imgURL = fileURL
+					if fn, ok := block["filename"].(string); ok && fn != "" {
+						name = fn
+					}
+				} else if fileURL, ok := block["url"].(string); ok {
+					imgURL = fileURL
+					if fn, ok := block["filename"].(string); ok && fn != "" {
+						name = fn
+					}
 				}
-			} else if strURL, ok := block["url"].(string); ok {
-				imgURL = strURL
+			case "document":
+				// Anthropic-style document block
+				if srcMap, ok := block["source"].(map[string]any); ok {
+					if srcType, _ := srcMap["type"].(string); srcType == "base64" {
+						if b64Data, ok := srcMap["data"].(string); ok {
+							mediaType, _ := srcMap["media_type"].(string)
+							if mediaType == "" {
+								mediaType = "application/pdf"
+							}
+							imgURL = fmt.Sprintf("data:%s;base64,%s", mediaType, b64Data)
+						}
+					}
+				} else if fileURL, ok := block["url"].(string); ok {
+					imgURL = fileURL
+				}
+			}
+
+			// Also check for inlineData / inline_data (Google GenAI style)
+			if imgURL == "" {
+				if inlineMap, ok := block["inlineData"].(map[string]any); ok {
+					if b64Data, ok := inlineMap["data"].(string); ok {
+						mediaType, _ := inlineMap["mimeType"].(string)
+						if mediaType == "" {
+							mediaType, _ = inlineMap["mime_type"].(string)
+						}
+						if mediaType == "" {
+							mediaType = "application/octet-stream"
+						}
+						imgURL = fmt.Sprintf("data:%s;base64,%s", mediaType, b64Data)
+					}
+				} else if inlineMap, ok := block["inline_data"].(map[string]any); ok {
+					if b64Data, ok := inlineMap["data"].(string); ok {
+						mediaType, _ := inlineMap["mimeType"].(string)
+						if mediaType == "" {
+							mediaType, _ = inlineMap["mime_type"].(string)
+						}
+						if mediaType == "" {
+							mediaType = "application/octet-stream"
+						}
+						imgURL = fmt.Sprintf("data:%s;base64,%s", mediaType, b64Data)
+					}
+				}
 			}
 
 			if imgURL == "" {
 				continue
 			}
 
-			name := "image"
-			if n, ok := block["name"].(string); ok && n != "" {
-				name = n
+			// Default name if not set
+			if name == "" {
+				name = "file"
 			}
 
-			mimeType := ""
-			data := []byte(nil)
-
+			// Process data URL or fetch from HTTP URL
 			if strings.HasPrefix(imgURL, "data:") {
 				commaIdx := strings.IndexByte(imgURL, ',')
 				if commaIdx < 0 {
@@ -321,43 +458,42 @@ func (c *Client) extractImageURLsFromMessages(ctx context.Context, messages []ch
 				}
 				header := imgURL[:commaIdx]
 				encodedData := imgURL[commaIdx+1:]
-				if strings.Contains(header, "image/jpeg") || strings.Contains(header, "image/jpg") {
-					mimeType = "image/jpeg"
-				} else if strings.Contains(header, "image/webp") {
-					mimeType = "image/webp"
-				} else if strings.Contains(header, "image/gif") {
-					mimeType = "image/gif"
-				} else {
-					mimeType = "image/png"
+
+				// Extract actual MIME type from data URL header (e.g., "data:application/pdf;base64")
+				// header format: "data:<mime-type>;base64" or "data:<mime-type>"
+				mimeType = extractMimeTypeFromDataURL(header)
+				if mimeType == "" {
+					mimeType = "application/octet-stream"
 				}
+
 				decoded, err := decodeBase64Data(encodedData)
 				if err != nil {
-					return nil, fmt.Errorf("failed to decode base64 image: %w", err)
+					return nil, fmt.Errorf("failed to decode base64 data: %w", err)
 				}
 				data = decoded
 			} else {
 				// SSRF protection: validate URL before fetching
 				parsedURL, err := url.Parse(imgURL)
 				if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-					return nil, fmt.Errorf("invalid image URL scheme: %s", imgURL)
+					return nil, fmt.Errorf("invalid file URL scheme: %s", imgURL)
 				}
 				// Resolve and check for private/loopback IPs
 				ips, err := net.LookupIP(parsedURL.Hostname())
 				if err != nil {
-					return nil, fmt.Errorf("failed to resolve image URL host: %w", err)
+					return nil, fmt.Errorf("failed to resolve file URL host: %w", err)
 				}
 				for _, ip := range ips {
 					if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-						return nil, fmt.Errorf("image URL resolves to private IP: %s", ip.String())
+						return nil, fmt.Errorf("file URL resolves to private IP: %s", ip.String())
 					}
 				}
 
-				// Use a dedicated client with redirect validation for external images
-				imageClient := &http.Client{
+				// Use a dedicated client with redirect validation for external files
+				fileClient := &http.Client{
 					Transport: c.httpClient.Transport,
 					Timeout:   30 * time.Second,
 					CheckRedirect: func(req *http.Request, via []*http.Request) error {
-						// For external image downloads: validate redirect count, scheme, and IP
+						// For external file downloads: validate redirect count, scheme, and IP
 						if len(via) >= 10 {
 							return fmt.Errorf("too many redirects")
 						}
@@ -384,24 +520,23 @@ func (c *Client) extractImageURLsFromMessages(ctx context.Context, messages []ch
 				}
 				req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
-				resp, err := imageClient.Do(req)
+				resp, err := fileClient.Do(req)
 				if err != nil {
-					return nil, fmt.Errorf("failed to fetch image URL: %w", err)
+					return nil, fmt.Errorf("failed to fetch file URL: %w", err)
 				}
-				// Close body immediately, not defer (inside loop)
 				body := resp.Body
 				if resp.StatusCode != http.StatusOK {
 					body.Close()
-					return nil, fmt.Errorf("failed to fetch image: HTTP %d", resp.StatusCode)
+					return nil, fmt.Errorf("failed to fetch file: HTTP %d", resp.StatusCode)
 				}
 
-				// Limit body size to 20 MiB
-				limitedReader := io.LimitReader(body, 20*1024*1024)
+				// Limit body size to 100 MiB (larger for documents/video/audio)
+				limitedReader := io.LimitReader(body, 100*1024*1024)
 				var readErr error
 				data, readErr = io.ReadAll(limitedReader)
-				body.Close() // Close immediately after reading
+				body.Close()
 				if readErr != nil {
-					return nil, fmt.Errorf("failed to read image data: %w", readErr)
+					return nil, fmt.Errorf("failed to read file data: %w", readErr)
 				}
 				mimeType = resp.Header.Get("Content-Type")
 				if mimeType == "" {
@@ -416,6 +551,11 @@ func (c *Client) extractImageURLsFromMessages(ctx context.Context, messages []ch
 				}
 			}
 
+			// If name has no extension, add one based on MIME type
+			if filepath.Ext(name) == "" {
+				name = addExtensionFromMimeType(name, mimeType)
+			}
+
 			files = append(files, uploadInput{
 				Name:     name,
 				MimeType: mimeType,
@@ -424,6 +564,71 @@ func (c *Client) extractImageURLsFromMessages(ctx context.Context, messages []ch
 		}
 	}
 	return files, nil
+}
+
+// extractMimeTypeFromDataURL extracts the MIME type from a data URL header.
+// header format: "data:<mime-type>;base64" or "data:<mime-type>"
+func extractMimeTypeFromDataURL(header string) string {
+	// Remove "data:" prefix
+	if !strings.HasPrefix(header, "data:") {
+		return ""
+	}
+	mimePart := header[5:] // skip "data:"
+	// Find the first ';' which separates MIME type from parameters (e.g., ";base64")
+	if semiIdx := strings.IndexByte(mimePart, ';'); semiIdx >= 0 {
+		mimePart = mimePart[:semiIdx]
+	}
+	return strings.TrimSpace(mimePart)
+}
+
+// addExtensionFromMimeType appends an appropriate file extension based on MIME type if name lacks one.
+func addExtensionFromMimeType(name, mimeType string) string {
+	if filepath.Ext(name) != "" {
+		return name
+	}
+	// Explicit mapping for common MIME types (deterministic across OSes, avoids /etc/mime.types variations)
+	switch mimeType {
+	case "application/pdf":
+		return name + ".pdf"
+	case "text/plain":
+		return name + ".txt"
+	case "text/csv":
+		return name + ".csv"
+	case "text/markdown":
+		return name + ".md"
+	case "application/json":
+		return name + ".json"
+	case "audio/mpeg", "audio/mp3":
+		return name + ".mp3"
+	case "audio/wav", "audio/x-wav":
+		return name + ".wav"
+	case "audio/ogg":
+		return name + ".ogg"
+	case "audio/mp4", "audio/aac":
+		return name + ".m4a"
+	case "video/mp4":
+		return name + ".mp4"
+	case "video/webm":
+		return name + ".webm"
+	case "video/quicktime":
+		return name + ".mov"
+	case "image/png":
+		return name + ".png"
+	case "image/jpeg", "image/jpg":
+		return name + ".jpg"
+	case "image/webp":
+		return name + ".webp"
+	case "image/gif":
+		return name + ".gif"
+	case "image/svg+xml":
+		return name + ".svg"
+	}
+	// Fallback to system mime.types
+	exts, _ := mime.ExtensionsByType(mimeType)
+	if len(exts) > 0 {
+		return name + exts[0]
+	}
+	return name
 }
 
 func (c *Client) pushIDOrDefault() string {

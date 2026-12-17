@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -15,13 +17,13 @@ var DefaultHeaders = map[string]string{
 	"Content-Type":       "application/x-www-form-urlencoded;charset=UTF-8",
 	"Origin":             "https://gemini.google.com",
 	"Referer":            "https://gemini.google.com/",
-	"Sec-Ch-Ua":          `"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"`,
+	"Sec-Ch-Ua":          `"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"`,
 	"Sec-Ch-Ua-Mobile":   "?0",
 	"Sec-Ch-Ua-Platform": `"Windows"`,
 	"Sec-Fetch-Dest":     "empty",
 	"Sec-Fetch-Mode":     "cors",
 	"Sec-Fetch-Site":     "same-origin",
-	"User-Agent":         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+	"User-Agent":         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
 	"X-Same-Domain":      "1",
 }
 
@@ -64,4 +66,32 @@ func httpClientWithDefaults(timeout time.Duration) *http.Client {
 			return nil
 		},
 	}
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return os.WriteFile(path, data, perm)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return err
+	}
+	_ = tmpFile.Chmod(perm)
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		if writeErr := os.WriteFile(path, data, perm); writeErr != nil {
+			cleanup()
+			return writeErr
+		}
+		cleanup()
+	}
+	return nil
 }

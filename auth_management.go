@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -179,18 +178,79 @@ func refreshGeminiWebAuth(req authRefreshRequest) authRefreshResponse {
 	label, _ := meta["label"].(string)
 	disabled, _ := meta["disabled"].(bool)
 
+	// Extract cookies from metadata
+	cookieHeader := ""
+	if cookies, ok := meta["cookies"].(string); ok && cookies != "" {
+		cookieHeader = cookies
+	} else if psid, ok := meta["secure_1psid"].(string); ok && psid != "" {
+		parts := []string{fmt.Sprintf("__Secure-1PSID=%s", psid)}
+		if psidts, ok := meta["secure_1psidts"].(string); ok && psidts != "" {
+			parts = append(parts, fmt.Sprintf("__Secure-1PSIDTS=%s", psidts))
+		}
+		cookieHeader = strings.Join(parts, "; ")
+	}
+
+	nextRefresh := time.Now().Add(45 * time.Minute).UTC()
+	rotated := false
+
+	if cookieHeader != "" {
+		// Create a lightweight client to rotate cookies
+		cfg := defaultConfig()
+		cfg.Cookies = cookieHeader
+		if authUser, ok := meta["auth_user"].(string); ok {
+			cfg.AuthUser = authUser
+		}
+		if proxy, ok := meta["proxy"].(string); ok {
+			cfg.Proxy = proxy
+		}
+
+		client, err := NewClient(cfg, false)
+		if err == nil {
+			// Set base URLs from current config
+			client.baseInitURL = EndpointInit
+			client.baseBatchExecURL = EndpointBatchExec
+			client.baseRotateURL = EndpointRotateCookies
+			client.baseUploadURL = EndpointUpload
+
+			ctx := context.Background()
+			if err := client.Init(ctx); err == nil {
+				if err := client.RotateCookies(); err == nil {
+					// Rotation succeeded, update metadata with new cookies
+					newCookieHeader := client.CookieHeader()
+					if newCookieHeader != "" {
+						meta["cookie"] = newCookieHeader
+						meta["cookies"] = newCookieHeader
+						meta["secure_1psid"] = client.cookies.Secure1PSID
+						meta["secure_1psidts"] = client.cookies.Secure1PSIDTS
+						meta["updated_at"] = time.Now().UTC().Format(time.RFC3339)
+						rotated = true
+					}
+				}
+			}
+			client.Close()
+		}
+	}
+
+	if !rotated {
+		// Rotation failed or no cookies - schedule retry sooner
+		nextRefresh = time.Now().Add(15 * time.Minute).UTC()
+	}
+
+	// Re-marshal StorageJSON with updated metadata
+	updatedStorage, _ := json.Marshal(meta)
+
 	auth := authData{
 		Provider:         providerID,
 		Label:            label,
 		Disabled:         disabled,
-		StorageJSON:      req.StorageJSON,
+		StorageJSON:      updatedStorage,
 		Metadata:         meta,
-		NextRefreshAfter: time.Now().Add(24 * time.Hour).UTC(),
+		NextRefreshAfter: nextRefresh,
 	}
 
 	return authRefreshResponse{
 		Auth:             auth,
-		NextRefreshAfter: auth.NextRefreshAfter,
+		NextRefreshAfter: nextRefresh,
 	}
 }
 
@@ -266,7 +326,7 @@ func writeGeminiWebAuthFile(path string, cfg pluginConfig) bool {
 	if errMarshal != nil {
 		return false
 	}
-	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+	if err := writeFileAtomic(path, encoded, 0o600); err != nil {
 		return false
 	}
 	return true
@@ -388,11 +448,8 @@ func handleStatus(req managementRequest) managementResponse {
 }
 
 func anonymousModelIDs() []string {
-	ids := make([]string, 0, len(anonymousModels))
-	for name := range anonymousModels {
-		ids = append(ids, name)
-	}
-	sort.Strings(ids)
+	ids := make([]string, len(advertisedAnonymousModels))
+	copy(ids, advertisedAnonymousModels)
 	return ids
 }
 
@@ -421,12 +478,19 @@ func getExistingClient(cfg pluginConfig, authMetadata map[string]any) *Client {
 }
 
 func putPooledClient(key string, client *Client) {
+	var toClose []*Client
 	clientPoolMu.Lock()
 	if old, ok := clientPool[key]; ok && old != client {
-		old.Close()
+		toClose = append(toClose, old)
 	}
 	clientPool[key] = client
+	clientPoolLastUsed[key] = time.Now()
+	toClose = append(toClose, evictOldestClientsLocked(maxClientPoolSize, key)...)
 	clientPoolMu.Unlock()
+
+	for _, c := range toClose {
+		c.Close()
+	}
 }
 
 func extractCookieHeader(raw string) string {
@@ -782,7 +846,7 @@ func handleUpdateCookies(req managementRequest) managementResponse {
 			return jsonManagementResponse(http.StatusInternalServerError, map[string]string{"error": "failed to create auth_dir: " + err.Error()})
 		}
 		encoded, _ := json.MarshalIndent(existingMeta, "", "  ")
-		if err := os.WriteFile(accountPath, encoded, 0o600); err != nil {
+		if err := writeFileAtomic(accountPath, encoded, 0o600); err != nil {
 			return jsonManagementResponse(http.StatusInternalServerError, map[string]string{"error": "failed to write auth file: " + err.Error()})
 		}
 		invalidateModelsCacheOnly()
@@ -838,10 +902,11 @@ func handleUpdateCookies(req managementRequest) managementResponse {
 		return jsonManagementResponse(http.StatusInternalServerError, map[string]string{"error": "failed to create auth_dir: " + err.Error()})
 	}
 	encoded, _ := json.MarshalIndent(existingMeta, "", "  ")
-	if err := os.WriteFile(accountPath, encoded, 0o600); err != nil {
+	if err := writeFileAtomic(accountPath, encoded, 0o600); err != nil {
 		return jsonManagementResponse(http.StatusInternalServerError, map[string]string{"error": "failed to write auth file: " + err.Error()})
 	}
 
+	reconcileAccounts()
 	invalidateModelsCacheOnly()
 	modelIDs := clientModelIDs(tempClient)
 	return jsonManagementResponse(http.StatusOK, map[string]any{
@@ -928,7 +993,7 @@ func handleRefreshAccount(req managementRequest) managementResponse {
 	}
 	meta["updated_at"] = now
 	if encoded, errMarshal := json.MarshalIndent(meta, "", "  "); errMarshal == nil {
-		_ = os.WriteFile(accountPath, encoded, 0o600)
+		_ = writeFileAtomic(accountPath, encoded, 0o600)
 	}
 
 	invalidateModelsCacheOnly()
@@ -1035,28 +1100,31 @@ func cachedEnabledModels(cfg pluginConfig) []ModelInfo {
 
 	clients := getAllClients()
 	var allModels []ModelInfo
+	seenModelIDs := make(map[string]bool)
+	hasAnonymousDiscovered := false
 	for _, client := range clients {
-		for _, m := range client.ListModels() {
-			allModels = append(allModels, ModelInfo{
-				ID:                         providerID + "/" + m.ID,
-				Object:                     "model",
-				OwnedBy:                    "google",
-				DisplayName:                m.DisplayName,
-				Name:                       m.ID,
-				Description:                m.Description,
-				SupportedGenerationMethods: []string{"chat-completions"},
-				UserDefined:                false,
-				Thinking: struct {
-					Levels []string `json:"Levels"`
-				}{Levels: []string{"low", "medium", "high"}},
-			})
+		models := client.ListModels()
+		if client.anonymous && len(models) > 0 {
+			hasAnonymousDiscovered = true
+		}
+		for _, m := range models {
+			modelID := providerID + "/" + m.ID
+			if seenModelIDs[modelID] {
+				continue
+			}
+			allModels = append(allModels, toPublicModelInfo(m))
+			seenModelIDs[modelID] = true
 		}
 	}
 
-	if cfg.AllowAnonymous {
-		for name := range anonymousModels {
+	if cfg.AllowAnonymous && !hasAnonymousDiscovered {
+		for _, name := range advertisedAnonymousModels {
+			modelID := providerID + "/" + name
+			if seenModelIDs[modelID] {
+				continue
+			}
 			allModels = append(allModels, ModelInfo{
-				ID:                         providerID + "/" + name,
+				ID:                         modelID,
 				Object:                     "model",
 				OwnedBy:                    "google",
 				DisplayName:                name,
@@ -1066,8 +1134,9 @@ func cachedEnabledModels(cfg pluginConfig) []ModelInfo {
 				UserDefined:                false,
 				Thinking: struct {
 					Levels []string `json:"Levels"`
-				}{Levels: []string{"low", "medium", "high"}},
+				}{Levels: []string{}},
 			})
+			seenModelIDs[modelID] = true
 		}
 	}
 
@@ -1114,7 +1183,7 @@ func pluginRegistration() registration {
 				{Name: "allow_anonymous", Type: "boolean", Default: false, Description: "Allow unauthenticated Gemini Web requests using static MODE_CATEGORY models."},
 				{Name: "temporary_chats", Type: "boolean", Default: false, Description: "Use stateless/incognito Gemini Web chats (inner[45] = 1)."},
 				{Name: "save_history", Type: "boolean", Default: true, Description: "Persist Gemini Web chat history (setting false behaves like temporary_chats: true)."},
-				{Name: "refresh_interval_minutes", Type: "integer", Default: 1440, Description: "Cookie rotation interval in minutes (minimum 10)."},
+				{Name: "refresh_interval_minutes", Type: "integer", Default: 45, Description: "Cookie rotation interval in minutes (minimum 10)."},
 				{Name: "max_retries", Type: "integer", Default: 3, Description: "Max retry attempts on transient errors, stream stalls, or canned error replies."},
 				{Name: "first_response_timeout", Type: "string", Default: "180s", Description: "Timeout before answer starts (0s disables)."},
 				{Name: "stream_idle_timeout", Type: "string", Default: "60s", Description: "Timeout after answer starts (0s disables)."},
@@ -1122,7 +1191,8 @@ func pluginRegistration() registration {
 				{Name: "proxy", Type: "string", Default: "", Description: "Optional HTTP/HTTPS proxy URL (falls back to environment proxy)."},
 				{Name: "default_model", Type: "string", Default: "gemini-auto", Description: "Fallback model ID."},
 				{Name: "reasoning_effort", Type: "enum", Default: "", EnumValues: []string{"low", "medium", "high"}, Description: "Default thinking level (low, medium, high). Empty uses per-model default."},
-				{Name: "gemini_bl", Type: "string", Default: "boq_assistant-bard-web-server_20260716.08_p0", Description: "Fallback build label for anonymous mode."},
+				{Name: "gemini_bl", Type: "string", Default: "boq_gemini-web-uiserver_20261207.02_p0", Description: "Fallback build label for anonymous mode."},
+				{Name: "auto_delete_expired_sessions", Type: "boolean", Default: false, Description: "Automatically delete expired/evicted Gemini Web conversations in the background using GzXR5e."},
 				{Name: "cookie_cache_dir", Type: "string", Default: "", Description: "Optional directory to cache rotated __Secure-1PSIDTS files."},
 				{Name: "error_replies", Type: "string", Default: "", Description: "Additional canned error replies to retry (one per line, YAML list format)."},
 				{Name: "max_prompt_bytes", Type: "integer", Default: 180000, Description: "Maximum prompt size in bytes before applying max_prompt_action (0 disables)."},
@@ -1142,8 +1212,8 @@ func pluginRegistration() registration {
 			ModelRouter:               true,
 			Executor:                  true,
 			ExecutorModelScope:        "oauth",
-			ExecutorInputFormats:      []string{"chat-completions", "responses", "anthropic", "gemini"},
-			ExecutorOutputFormats:     []string{"chat-completions", "responses", "anthropic", "gemini"},
+			ExecutorInputFormats:      []string{"chat-completions", "responses", "openai-response", "anthropic", "gemini"},
+			ExecutorOutputFormats:     []string{"chat-completions", "responses", "openai-response", "anthropic", "gemini"},
 			ManagementAPI:             true,
 			QuotaProvider:             true,
 			AuthProvider:              true,

@@ -1100,7 +1100,7 @@ func TestBuildOpenAIResponse(t *testing.T) {
 }
 
 func TestBuildOpenAIStreamChunk(t *testing.T) {
-	chunk, err := buildOpenAIStreamChunk("test-id", "gemini-auto", "Hello", "Thinking", "", nil, "", true, 1234567890)
+	chunk, err := buildOpenAIStreamChunk("test-id", "gemini-auto", "Hello", "Thinking", "cid|rid|rcid", nil, "", true, 1234567890)
 	if err != nil {
 		t.Fatalf("buildOpenAIStreamChunk error: %v", err)
 	}
@@ -1122,8 +1122,100 @@ func TestBuildOpenAIStreamChunk(t *testing.T) {
 	if delta["reasoning_content"] != "Thinking" {
 		t.Error("reasoning_content delta mismatch")
 	}
+	if delta["role"] != "assistant" {
+		t.Error("delta.role should be 'assistant' on first chunk")
+	}
 	if chunkMap["conversation_id"] == "" {
 		t.Error("conversation_id should be set on first chunk")
+	}
+
+	// Test final chunk with conversation_id and finish_reason
+	finalChunk, err := buildOpenAIStreamChunk("test-id", "gemini-auto", "", "", "cid|rid|rcid", nil, "stop", false, 1234567890)
+	if err != nil {
+		t.Fatalf("buildOpenAIStreamChunk final error: %v", err)
+	}
+	var finalMap map[string]any
+	if err := json.Unmarshal(finalChunk, &finalMap); err != nil {
+		t.Fatalf("unmarshal final error: %v", err)
+	}
+	if finalMap["conversation_id"] != "cid|rid|rcid" {
+		t.Error("conversation_id should be set on final chunk with finish_reason")
+	}
+	choices = finalMap["choices"].([]any)
+	choice = choices[0].(map[string]any)
+	if choice["finish_reason"] != "stop" {
+		t.Error("finish_reason should be 'stop' on final chunk")
+	}
+	delta = choice["delta"].(map[string]any)
+	if delta["role"] != nil {
+		t.Error("delta.role should not be set on non-first chunk")
+	}
+}
+
+func TestOpenAIToolCallsIndexConsistency(t *testing.T) {
+	calls := []openAIToolCall{
+		{
+			ID:   "call_0",
+			Type: "function",
+			Function: openAIFunctionCallDesc{
+				Name:      "get_weather",
+				Arguments: `{"city":"Istanbul"}`,
+			},
+		},
+		{
+			ID:   "call_1",
+			Type: "function",
+			Function: openAIFunctionCallDesc{
+				Name:      "get_time",
+				Arguments: `{"tz":"Europe/Istanbul"}`,
+			},
+		},
+	}
+
+	// Non-streaming response: neither element should carry "index"
+	nonStreamBytes, err := buildOpenAIResponse("gemini-auto", "", "", "", calls, nil, "tool_calls")
+	if err != nil {
+		t.Fatalf("buildOpenAIResponse error: %v", err)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(nonStreamBytes, &resp); err != nil {
+		t.Fatalf("unmarshal non-stream error: %v", err)
+	}
+	msg := resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+	nonStreamCalls := msg["tool_calls"].([]any)
+	if len(nonStreamCalls) != 2 {
+		t.Fatalf("non-stream tool_calls len = %d, want 2", len(nonStreamCalls))
+	}
+	for i, item := range nonStreamCalls {
+		tc := item.(map[string]any)
+		if _, hasIndex := tc["index"]; hasIndex {
+			t.Errorf("non-stream tool_calls[%d] unexpectedly contains index: %v", i, tc["index"])
+		}
+	}
+
+	// Streaming chunk: every element must carry "index" (0, 1, ...)
+	streamBytes, err := buildOpenAIStreamChunk("chatcmpl-1", "gemini-auto", "", "", "", calls, "tool_calls", false, 1234567890)
+	if err != nil {
+		t.Fatalf("buildOpenAIStreamChunk error: %v", err)
+	}
+	var chunk map[string]any
+	if err := json.Unmarshal(streamBytes, &chunk); err != nil {
+		t.Fatalf("unmarshal stream chunk error: %v", err)
+	}
+	delta := chunk["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+	streamCalls := delta["tool_calls"].([]any)
+	if len(streamCalls) != 2 {
+		t.Fatalf("stream tool_calls len = %d, want 2", len(streamCalls))
+	}
+	for i, item := range streamCalls {
+		tc := item.(map[string]any)
+		rawIdx, hasIndex := tc["index"]
+		if !hasIndex {
+			t.Fatalf("stream tool_calls[%d] missing index", i)
+		}
+		if idxFloat, ok := rawIdx.(float64); !ok || int(idxFloat) != i {
+			t.Errorf("stream tool_calls[%d].index = %v, want %d", i, rawIdx, i)
+		}
 	}
 }
 
@@ -1189,5 +1281,43 @@ func TestIsCJKRune(t *testing.T) {
 		if result != tt.expected {
 			t.Errorf("isCJKRune(%c) = %v, want %v", tt.r, result, tt.expected)
 		}
+	}
+}
+
+func TestStripPromptTagHallucinations(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain_text_untouched",
+			in:   "  Hello world  ",
+			want: "  Hello world  ",
+		},
+		{
+			name: "leaked_tool_block_at_end",
+			in:   "Checking file.\n<|im_end|>\n<|im_start|>tool\n[Result:read_file]\npackage main\n",
+			want: "Checking file.",
+		},
+		{
+			name: "leaked_tool_block_followed_by_assistant",
+			in:   "Checking file.\n<|im_end|>\n<|im_start|>tool\n[Result:read_file]\npackage main\n<|im_end|>\n<|im_start|>assistant\nFinal answer",
+			want: "Checking file.\nFinal answer",
+		},
+		{
+			name: "stray_im_markers_only",
+			in:   "<|im_start|>assistant\nHello there<|im_end|>",
+			want: "Hello there",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := stripPromptTagHallucinations(tt.in)
+			if got != tt.want {
+				t.Errorf("stripPromptTagHallucinations() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

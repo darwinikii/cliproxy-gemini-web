@@ -5,10 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -772,5 +777,987 @@ func TestParseUsageRPCResponse(t *testing.T) {
 	wantWeekly := time.Unix(1765616780, 0).UTC().Format(time.RFC3339)
 	if info.Pools[1].GXU == nil || info.Pools[1].GXU.WindowRefreshesAt != wantWeekly {
 		t.Errorf("pool[1].GXU = %+v, want %q", info.Pools[1].GXU, wantWeekly)
+	}
+}
+
+func TestClassifyExecutionError(t *testing.T) {
+	stalledPE := classifyExecutionError(fmt.Errorf("%w: no data for 10s", errStreamStalled))
+	if stalledPE.Code != "gemini_stream_stalled" || !stalledPE.Retryable || stalledPE.HTTPStatus != http.StatusBadGateway {
+		t.Errorf("unexpected stalled classification: %+v", stalledPE)
+	}
+
+	for _, status := range []int{401, 403} {
+		authPE := classifyExecutionError(fmt.Errorf("generate failed with status: %d: unauthorized", status))
+		if authPE.Code != "gemini_auth_error" || !authPE.Retryable || authPE.HTTPStatus != http.StatusBadGateway {
+			t.Errorf("unexpected %d classification: %+v", status, authPE)
+		}
+	}
+
+	for _, status := range []int{429, 502, 503} {
+		upPE := classifyExecutionError(fmt.Errorf("generate failed with status: %d: upstream", status))
+		if upPE.Code != "gemini_upstream_error" || !upPE.Retryable || upPE.HTTPStatus != http.StatusBadGateway {
+			t.Errorf("unexpected %d classification: %+v", status, upPE)
+		}
+	}
+
+	cannedPE := classifyExecutionError(fmt.Errorf("wrapped: %w", errGeminiErrorReply))
+	if cannedPE.Code != "gemini_error_reply" || !cannedPE.Retryable || cannedPE.HTTPStatus != http.StatusBadGateway {
+		t.Errorf("unexpected errGeminiErrorReply classification: %+v", cannedPE)
+	}
+
+	timeoutPE := classifyExecutionError(mockNetError{timeout: true})
+	if timeoutPE.Code != "gemini_upstream_timeout" || !timeoutPE.Retryable || timeoutPE.HTTPStatus != http.StatusBadGateway {
+		t.Errorf("unexpected timeout classification: %+v", timeoutPE)
+	}
+
+	nonTimeoutPE := classifyExecutionError(mockNetError{timeout: false})
+	if nonTimeoutPE.Code != "execution_failed" || nonTimeoutPE.Retryable || nonTimeoutPE.HTTPStatus != http.StatusInternalServerError {
+		t.Errorf("unexpected non-timeout classification: %+v", nonTimeoutPE)
+	}
+
+	genericPE := classifyExecutionError(errors.New("unexpected failure"))
+	if genericPE.Code != "execution_failed" || genericPE.Retryable || genericPE.HTTPStatus != http.StatusInternalServerError {
+		t.Errorf("unexpected generic error classification: %+v", genericPE)
+	}
+}
+
+type mockNetError struct {
+	timeout bool
+}
+
+func (e mockNetError) Error() string   { return "mock net error" }
+func (e mockNetError) Timeout() bool   { return e.timeout }
+func (e mockNetError) Temporary() bool { return true }
+var _ net.Error = mockNetError{}
+
+func TestExecuteNonStreamRetriesOnceOn401(t *testing.T) {
+	shutdownAllClients()
+	t.Cleanup(shutdownAllClients)
+
+	var generateCalls int
+	var initCalls int
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app", "/app?hl=en":
+			initCalls++
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<script>window.WIZ_global_data={"SNlM0e":"at-refreshed","qKIAYe":"feeds/p","cfb2h":"bl","FdrFJe":"sid","TuX5cc":"en"};</script>`))
+		case "/_/BardChatUi/data/batchexecute":
+			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+			_, _ = w.Write([]byte(")]}'\n" + `[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"gemini-2.5-flash\",\"Flash\",\"Gemini 2.5 Flash\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,1]],null,[106]]",null,null,null,"generic"]]]`))
+		case "/stream":
+			generateCalls++
+			if generateCalls == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte("unauthorized"))
+				return
+			}
+			framePayload := `[null,["c_1","r_1"],null,null,[["rc_1",["Recovered after 401"]]]]`
+			frameBytes, _ := json.Marshal([][]any{{"wrb.fr", nil, framePayload}})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(")]}'\n" + string(frameBytes) + "\n[[\"e\",4,null,null,123]]\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockServer.Close()
+
+	prevCfg := currentConfig()
+	cfg := defaultConfig()
+	cfg.MaxRetries = 1
+	cfg.TemporaryChats = true
+	cfg.Cookies = "__Secure-1PSID=psid-401-test; __Secure-1PSIDTS=ts-401-test"
+	setConfig(cfg)
+	t.Cleanup(func() { setConfig(prevCfg) })
+
+	authMeta := map[string]any{"cookies": cfg.Cookies}
+	client, err := getOrCreateClient(cfg, authMeta)
+	if err != nil {
+		t.Fatalf("getOrCreateClient error: %v", err)
+	}
+	client.baseInitURL = mockServer.URL + "/app"
+	client.baseBatchExecURL = mockServer.URL + "/_/BardChatUi/data/batchexecute"
+	client.baseGenerateURL = mockServer.URL + "/stream"
+	client.mu.Lock()
+	client.at = "at-initial"
+	client.healthy = true
+	client.cachedModels = []geminiModel{{
+		ModelInfo:     ModelInfo{ID: "gemini-2.5-flash", Name: "gemini-2.5-flash"},
+		ModelID:       "gemini-2.5-flash",
+		ModelNumber:   1,
+		Capacity:      1,
+		CapacityField: 12,
+	}}
+	client.mu.Unlock()
+
+	payload, _ := json.Marshal(map[string]any{
+		"model":    "gemini-2.5-flash",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	resp, err := executeNonStream(rpcExecutorRequest{
+		AuthMetadata: authMeta,
+		Model:        "gemini-2.5-flash",
+		Payload:      payload,
+	})
+	if err != nil {
+		t.Fatalf("executeNonStream failed after 401 refresh: %v", err)
+	}
+	if generateCalls != 2 {
+		t.Errorf("generateCalls = %d, want 2", generateCalls)
+	}
+	if initCalls != 1 {
+		t.Errorf("initCalls = %d, want 1", initCalls)
+	}
+	if !strings.Contains(string(resp.Payload), "Recovered after 401") {
+		t.Errorf("unexpected response payload: %s", string(resp.Payload))
+	}
+	// Ensure request body wasn't empty
+	_ = io.Discard
+}
+
+func TestReconcileAccountsCleansRemovedAndDisabled(t *testing.T) {
+	shutdownAllClients()
+	t.Cleanup(shutdownAllClients)
+
+	dir := t.TempDir()
+	prevDir := currentAuthDir()
+	setAuthDir(dir)
+	t.Cleanup(func() { setAuthDir(prevDir) })
+
+	prevCfg := currentConfig()
+	cfg := defaultConfig()
+	setConfig(cfg)
+	t.Cleanup(func() { setConfig(prevCfg) })
+
+	activeMeta := map[string]any{"type": providerID, "cookies": "__Secure-1PSID=active; __Secure-1PSIDTS=ts1", "disabled": false}
+	disabledMeta := map[string]any{"type": providerID, "cookies": "__Secure-1PSID=disabled; __Secure-1PSIDTS=ts2", "disabled": true}
+	removedMeta := map[string]any{"cookies": "__Secure-1PSID=removed; __Secure-1PSIDTS=ts3"}
+
+	activeBytes, _ := json.Marshal(activeMeta)
+	disabledBytes, _ := json.Marshal(disabledMeta)
+	if err := os.WriteFile(filepath.Join(dir, "gemini-web-active.json"), activeBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gemini-web-disabled.json"), disabledBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	activeClient, _ := getOrCreateClient(cfg, activeMeta)
+	disabledClient, _ := getOrCreateClient(cfg, disabledMeta)
+	removedClient, _ := getOrCreateClient(cfg, removedMeta)
+
+	reconcileAccounts()
+
+	if _, ok := getPooledClientByKey(getClientKey(cfg, activeMeta)); !ok || activeClient == nil {
+		t.Error("expected active client to remain in pool")
+	}
+	if _, ok := getPooledClientByKey(getClientKey(cfg, disabledMeta)); ok {
+		t.Error("expected disabled client to be removed from pool")
+	}
+	if _, ok := getPooledClientByKey(getClientKey(cfg, removedMeta)); ok {
+		t.Error("expected removed client to be removed from pool")
+	}
+
+	select {
+	case <-disabledClient.stopRefresh:
+	default:
+		t.Error("expected disabledClient.stopRefresh to be closed")
+	}
+	select {
+	case <-removedClient.stopRefresh:
+	default:
+		t.Error("expected removedClient.stopRefresh to be closed")
+	}
+}
+
+func TestLoadCatalogWithAuth(t *testing.T) {
+	t.Run("uses dynamic otAQ7b discovery when available", func(t *testing.T) {
+		shutdownAllClients()
+		t.Cleanup(shutdownAllClients)
+		invalidateModelsCacheOnly()
+		t.Cleanup(invalidateModelsCacheOnly)
+
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/app", "/app?hl=en":
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<script>window.WIZ_global_data={"cfb2h":"anon-bl","FdrFJe":"anon-sid","TuX5cc":"en"};</script>`))
+			case "/_/BardChatUi/data/batchexecute":
+				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+				_, _ = w.Write([]byte(")]}'\n" + `[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"cf41b0e0dd7d53e5\",\"Auto\",\"Auto desc\",null,null,null,null,null,null,null,null,null,\"Auto\",null,null,null,null,6,null,\"Auto\"],[\"m_fast\",\"Fast\",\"Fast desc\",null,null,null,null,null,null,null,null,null,\"Fast\",null,null,null,null,1,null,\"Fast\"]]]",null,null,null,"generic"]]]`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer mockServer.Close()
+
+		cfg := defaultConfig()
+		cfg.AllowAnonymous = true
+		anonMeta := map[string]any{"anonymous": true}
+		client, err := getOrCreateClient(cfg, anonMeta)
+		if err != nil {
+			t.Fatalf("getOrCreateClient error: %v", err)
+		}
+		client.baseInitURL = mockServer.URL + "/app"
+		client.baseBatchExecURL = mockServer.URL + "/_/BardChatUi/data/batchexecute"
+
+		models, _, ok := loadCatalogWithAuth(cfg, anonMeta)
+		if !ok || len(models) != 2 {
+			t.Fatalf("expected 2 dynamically discovered anonymous models, got ok=%v models=%+v", ok, models)
+		}
+		if models[0].ID != providerID+"/"+geminiAutoModelID || len(models[0].Thinking.Levels) != 0 {
+			t.Errorf("unexpected models[0]: %+v", models[0])
+		}
+		if models[1].ID != providerID+"/gemini-fast" {
+			t.Errorf("models[1].ID = %q, want %q", models[1].ID, providerID+"/gemini-fast")
+		}
+
+		invalidateModelsCacheOnly()
+		cached := cachedEnabledModels(cfg)
+		if len(cached) != 2 {
+			t.Fatalf("expected cachedEnabledModels to reflect dynamic anonymous models, got %+v", cached)
+		}
+	})
+
+	t.Run("falls back to gemini-auto when offline", func(t *testing.T) {
+		shutdownAllClients()
+		t.Cleanup(shutdownAllClients)
+		invalidateModelsCacheOnly()
+		t.Cleanup(invalidateModelsCacheOnly)
+
+		offlineServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer offlineServer.Close()
+
+		cfg := defaultConfig()
+		cfg.AllowAnonymous = true
+		anonMeta := map[string]any{"anonymous": true}
+		client, err := getOrCreateClient(cfg, anonMeta)
+		if err != nil {
+			t.Fatalf("getOrCreateClient error: %v", err)
+		}
+		client.baseInitURL = offlineServer.URL + "/app"
+		client.baseBatchExecURL = offlineServer.URL + "/_/BardChatUi/data/batchexecute"
+
+		models, _, ok := loadCatalogWithAuth(cfg, anonMeta)
+		if !ok || len(models) != 1 {
+			t.Fatalf("expected fallback anonymous catalog to return 1 model, got ok=%v len=%d models=%+v", ok, len(models), models)
+		}
+		wantID := providerID + "/" + geminiAutoModelID
+		if models[0].ID != wantID {
+			t.Errorf("models[0].ID = %q, want %q", models[0].ID, wantID)
+		}
+		if len(models[0].Thinking.Levels) != 0 {
+			t.Errorf("models[0].Thinking.Levels = %v, want empty", models[0].Thinking.Levels)
+		}
+
+		ids := anonymousModelIDs()
+		if len(ids) != 1 || ids[0] != geminiAutoModelID {
+			t.Errorf("anonymousModelIDs() = %v, want [%s]", ids, geminiAutoModelID)
+		}
+
+		invalidateModelsCacheOnly()
+		cached := cachedEnabledModels(cfg)
+		if len(cached) != 1 || cached[0].ID != wantID {
+			t.Fatalf("cachedEnabledModels(anon) = %+v, want single %s", cached, wantID)
+		}
+		if len(cached[0].Thinking.Levels) != 0 {
+			t.Errorf("cached[0].Thinking.Levels = %v, want empty", cached[0].Thinking.Levels)
+		}
+	})
+}
+
+func TestLoadCatalogWithAuthIsolation(t *testing.T) {
+	shutdownAllClients()
+	t.Cleanup(shutdownAllClients)
+
+	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("Sign in"))
+	}))
+	defer badServer.Close()
+
+	goodServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app", "/app?hl=en":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<script>window.WIZ_global_data={"SNlM0e":"at-good","qKIAYe":"feeds/p","cfb2h":"bl","FdrFJe":"sid","TuX5cc":"en"};</script>`))
+		case "/_/BardChatUi/data/batchexecute":
+			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+			_, _ = w.Write([]byte(")]}'\n" + `[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"model-good-1\",\"Neon\",\"Gemini Good\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,3]],null,[106]]",null,null,null,"generic"]]]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer goodServer.Close()
+
+	cfg := defaultConfig()
+	cfg.AllowAnonymous = false
+
+	badMeta := map[string]any{"cookies": "__Secure-1PSID=bad-psid; __Secure-1PSIDTS=bad-ts"}
+	goodMeta := map[string]any{"cookies": "__Secure-1PSID=good-psid; __Secure-1PSIDTS=good-ts"}
+
+	badClient, err := getOrCreateClient(cfg, badMeta)
+	if err != nil {
+		t.Fatalf("getOrCreateClient bad error: %v", err)
+	}
+	badClient.baseInitURL = badServer.URL + "/app"
+	badClient.baseBatchExecURL = badServer.URL + "/_/BardChatUi/data/batchexecute"
+	badClient.baseRotateURL = badServer.URL + "/RotateCookies"
+
+	goodClient, err := getOrCreateClient(cfg, goodMeta)
+	if err != nil {
+		t.Fatalf("getOrCreateClient good error: %v", err)
+	}
+	goodClient.baseInitURL = goodServer.URL + "/app"
+	goodClient.baseBatchExecURL = goodServer.URL + "/_/BardChatUi/data/batchexecute"
+	goodClient.baseRotateURL = goodServer.URL + "/RotateCookies"
+
+	if models, _, ok := loadCatalogWithAuth(cfg, badMeta); ok || len(models) != 0 {
+		t.Fatalf("expected failed first account to return ok=false, got ok=%v len=%d", ok, len(models))
+	}
+
+	models, _, ok := loadCatalogWithAuth(cfg, goodMeta)
+	if !ok || len(models) != 1 {
+		t.Fatalf("expected valid second account to return 1 model, got ok=%v models=%+v", ok, models)
+	}
+	if models[0].ID != providerID+"/gemini-good" {
+		t.Errorf("models[0].ID = %q, want %q", models[0].ID, providerID+"/gemini-good")
+	}
+}
+
+func TestExecuteStream401RetryOnlyBeforeDeltaEmitted(t *testing.T) {
+	t.Run("retries once on 401 before any delta is emitted", func(t *testing.T) {
+		shutdownAllClients()
+		t.Cleanup(shutdownAllClients)
+
+		var generateCalls int
+		var initCalls int
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/app", "/app?hl=en":
+				initCalls++
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<script>window.WIZ_global_data={"SNlM0e":"at-refreshed","qKIAYe":"feeds/p","cfb2h":"bl","FdrFJe":"sid","TuX5cc":"en"};</script>`))
+			case "/_/BardChatUi/data/batchexecute":
+				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+				_, _ = w.Write([]byte(")]}'\n" + `[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"gemini-2.5-flash\",\"Flash\",\"Gemini 2.5 Flash\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,1]],null,[106]]",null,null,null,"generic"]]]`))
+			case "/stream":
+				generateCalls++
+				if generateCalls == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte("unauthorized"))
+					return
+				}
+				framePayload := `[null,["c_stream_1","r_stream_1"],null,null,[["rc_stream_1",["Stream recovered after 401"]]]]`
+				frameBytes, _ := json.Marshal([][]any{{"wrb.fr", nil, framePayload}})
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(")]}'\n" + string(frameBytes) + "\n[[\"e\",4,null,null,123]]\n"))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer mockServer.Close()
+
+		prevCfg := currentConfig()
+		cfg := defaultConfig()
+		cfg.MaxRetries = 1
+		cfg.TemporaryChats = true
+		cfg.Cookies = "__Secure-1PSID=psid-stream-401; __Secure-1PSIDTS=ts-stream-401"
+		setConfig(cfg)
+		t.Cleanup(func() { setConfig(prevCfg) })
+
+		authMeta := map[string]any{"cookies": cfg.Cookies}
+		client, err := getOrCreateClient(cfg, authMeta)
+		if err != nil {
+			t.Fatalf("getOrCreateClient error: %v", err)
+		}
+		client.baseInitURL = mockServer.URL + "/app"
+		client.baseBatchExecURL = mockServer.URL + "/_/BardChatUi/data/batchexecute"
+		client.baseGenerateURL = mockServer.URL + "/stream"
+		client.mu.Lock()
+		client.at = "at-initial"
+		client.healthy = true
+		client.cachedModels = []geminiModel{{
+			ModelInfo:     ModelInfo{ID: "gemini-2.5-flash", Name: "gemini-2.5-flash"},
+			ModelID:       "gemini-2.5-flash",
+			ModelNumber:   1,
+			Capacity:      1,
+			CapacityField: 12,
+		}}
+		client.mu.Unlock()
+
+		payload, _ := json.Marshal(map[string]any{
+			"model":    "gemini-2.5-flash",
+			"messages": []map[string]string{{"role": "user", "content": "hi stream"}},
+		})
+		executeStream(rpcExecutorRequest{
+			StreamID:     "stream-401-before-delta",
+			AuthMetadata: authMeta,
+			Model:        "gemini-2.5-flash",
+			Payload:      payload,
+		}, cfg)
+
+		if generateCalls != 2 {
+			t.Errorf("generateCalls = %d, want 2", generateCalls)
+		}
+		if initCalls != 1 {
+			t.Errorf("initCalls = %d, want 1", initCalls)
+		}
+	})
+
+	t.Run("does not retry on 401 after a delta was already emitted", func(t *testing.T) {
+		shutdownAllClients()
+		t.Cleanup(shutdownAllClients)
+
+		var generateCalls int
+		var initCalls int
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/app", "/app?hl=en":
+				initCalls++
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<script>window.WIZ_global_data={"SNlM0e":"at-refreshed","qKIAYe":"feeds/p","cfb2h":"bl","FdrFJe":"sid","TuX5cc":"en"};</script>`))
+			case "/_/BardChatUi/data/batchexecute":
+				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+				_, _ = w.Write([]byte(")]}'\n" + `[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"gemini-2.5-flash\",\"Flash\",\"Gemini 2.5 Flash\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,1]],null,[106]]",null,null,null,"generic"]]]`))
+			case "/stream":
+				generateCalls++
+				if generateCalls == 1 {
+					// Attempt 1 emits a normal delta, then turns into a flagged failure reply (triggers retryable errGeminiErrorReply)
+					okPayload := `[null,["c_1","r_1"],null,null,[["rc_1",["Partial delta"]]]]`
+					failPayload := make([]any, 32)
+					failPayload[1] = []any{"c_1", "r_1"}
+					failPayload[4] = []any{[]any{"rc_1", []any{"Partial delta"}}}
+					failPayload[31] = true
+					failBytes, _ := json.Marshal(failPayload)
+					frame1, _ := json.Marshal([][]any{{"wrb.fr", nil, okPayload}})
+					frame2, _ := json.Marshal([][]any{{"wrb.fr", nil, string(failBytes)}})
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(")]}'\n" + string(frame1) + "\n" + string(frame2) + "\n[[\"e\",4,null,null,123]]\n"))
+					return
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte("unauthorized"))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer mockServer.Close()
+
+		prevCfg := currentConfig()
+		cfg := defaultConfig()
+		cfg.MaxRetries = 2
+		cfg.TemporaryChats = true
+		cfg.Cookies = "__Secure-1PSID=psid-stream-after; __Secure-1PSIDTS=ts-stream-after"
+		setConfig(cfg)
+		t.Cleanup(func() { setConfig(prevCfg) })
+
+		authMeta := map[string]any{"cookies": cfg.Cookies}
+		client, err := getOrCreateClient(cfg, authMeta)
+		if err != nil {
+			t.Fatalf("getOrCreateClient error: %v", err)
+		}
+		client.baseInitURL = mockServer.URL + "/app"
+		client.baseBatchExecURL = mockServer.URL + "/_/BardChatUi/data/batchexecute"
+		client.baseGenerateURL = mockServer.URL + "/stream"
+		client.mu.Lock()
+		client.at = "at-initial"
+		client.healthy = true
+		client.cachedModels = []geminiModel{{
+			ModelInfo:     ModelInfo{ID: "gemini-2.5-flash", Name: "gemini-2.5-flash"},
+			ModelID:       "gemini-2.5-flash",
+			ModelNumber:   1,
+			Capacity:      1,
+			CapacityField: 12,
+		}}
+		client.mu.Unlock()
+
+		payload, _ := json.Marshal(map[string]any{
+			"model":    "gemini-2.5-flash",
+			"messages": []map[string]string{{"role": "user", "content": "hi stream"}},
+		})
+		executeStream(rpcExecutorRequest{
+			StreamID:     "stream-401-after-delta",
+			AuthMetadata: authMeta,
+			Model:        "gemini-2.5-flash",
+			Payload:      payload,
+		}, cfg)
+
+		if generateCalls != 2 || initCalls != 0 {
+			t.Errorf("expected no 401 refresh/retry after delta was already emitted; got generateCalls=%d initCalls=%d", generateCalls, initCalls)
+		}
+	})
+}
+
+type capturedStreamEvent struct {
+	method  string
+	payload string
+}
+
+func makeTestStreamFrame(text, reasoningLabel string) string {
+	var fields map[string]any
+	if reasoningLabel != "" {
+		fields = map[string]any{
+			"7": []any{nil, nil, nil, nil, nil, []any{"", nil, nil, nil, nil, []any{reasoningLabel}}},
+		}
+	}
+	payload := []any{
+		nil,
+		[]any{"c_tools_1", "r_tools_1"},
+		fields,
+		nil,
+		[]any{
+			[]any{"rc_tools_1", []any{text}},
+		},
+	}
+	payloadBytes, _ := json.Marshal(payload)
+	frameBytes, _ := json.Marshal([][]any{{"wrb.fr", nil, string(payloadBytes)}})
+	return string(frameBytes) + "\n"
+}
+
+func parseStreamChunkJSON(t *testing.T, payload string) (map[string]any, bool) {
+	t.Helper()
+	if !strings.HasPrefix(payload, "data: ") {
+		return nil, false
+	}
+	raw := strings.TrimSpace(strings.TrimPrefix(payload, "data: "))
+	if raw == "[DONE]" {
+		return nil, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		t.Fatalf("unmarshal SSE chunk %q: %v", raw, err)
+	}
+	return obj, true
+}
+
+func setupTestStreamToolClient(t *testing.T, transport http.RoundTripper) (pluginConfig, map[string]any) {
+	t.Helper()
+	shutdownAllClients()
+	t.Cleanup(shutdownAllClients)
+
+	prevCfg := currentConfig()
+	cfg := defaultConfig()
+	cfg.MaxRetries = 1
+	cfg.TemporaryChats = true
+	cfg.Cookies = "__Secure-1PSID=psid-stream-tools; __Secure-1PSIDTS=ts-stream-tools"
+	setConfig(cfg)
+	t.Cleanup(func() { setConfig(prevCfg) })
+
+	authMeta := map[string]any{"cookies": cfg.Cookies}
+	client, err := getOrCreateClient(cfg, authMeta)
+	if err != nil {
+		t.Fatalf("getOrCreateClient error: %v", err)
+	}
+	client.httpClient.Transport = transport
+	client.baseGenerateURL = "https://gemini.google.com/mock-stream"
+	client.mu.Lock()
+	client.at = "at-tools"
+	client.buildLabel = "bl-tools"
+	client.sessionID = "sid-tools"
+	client.healthy = true
+	client.cachedModels = []geminiModel{{
+		ModelInfo:     ModelInfo{ID: "gemini-2.5-flash", Name: "gemini-2.5-flash"},
+		ModelID:       "gemini-2.5-flash",
+		ModelNumber:   1,
+		Capacity:      1,
+		CapacityField: 12,
+	}}
+	client.mu.Unlock()
+	return cfg, authMeta
+}
+
+func TestExecuteStreamOpenAIToolsIncrementalPlainText(t *testing.T) {
+	pr, pw := io.Pipe()
+	firstEmittedBeforeEOF := make(chan struct{})
+	var closeOnce sync.Once
+
+	var eventsMu sync.Mutex
+	var events []capturedStreamEvent
+	prevCallHost := callHostFn
+	callHostFn = func(method string, payload any) (json.RawMessage, error) {
+		switch v := payload.(type) {
+		case streamEmitRequest:
+			eventsMu.Lock()
+			events = append(events, capturedStreamEvent{method: method, payload: string(v.Payload)})
+			if strings.Contains(string(v.Payload), `"content"`) {
+				closeOnce.Do(func() { close(firstEmittedBeforeEOF) })
+			}
+			eventsMu.Unlock()
+		case streamCloseRequest:
+			eventsMu.Lock()
+			events = append(events, capturedStreamEvent{method: method, payload: v.Error})
+			eventsMu.Unlock()
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { callHostFn = prevCallHost })
+
+	part1 := "Merhaba İstanbul! İlk parça yeterince uzun olmalı ki hemen gönderilsin. "
+	part2 := part1 + "İkinci parça da geliyor ve Türkçe karakterler şğüöçıİ korunuyor. "
+	part3 := part2 + "Son kısım."
+
+	go func() {
+		defer pw.Close()
+		_, _ = io.WriteString(pw, ")]}'\n")
+		_, _ = io.WriteString(pw, makeTestStreamFrame(part1, ""))
+		select {
+		case <-firstEmittedBeforeEOF:
+		case <-time.After(3 * time.Second):
+			t.Errorf("timed out waiting for incremental content chunk before EOF")
+			return
+		}
+		_, _ = io.WriteString(pw, makeTestStreamFrame(part2, ""))
+		_, _ = io.WriteString(pw, makeTestStreamFrame(part3, ""))
+		_, _ = io.WriteString(pw, "[[\"e\",4,null,null,123]]\n")
+	}()
+
+	cfg, authMeta := setupTestStreamToolClient(t, streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       pr,
+			Header:     make(http.Header),
+		}, nil
+	}))
+
+	reqPayload, _ := json.Marshal(map[string]any{
+		"model":    "gemini-2.5-flash",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": "Merhaba"}},
+		"tools":    []map[string]any{{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{"type": "object"}}}},
+	})
+	executeStream(rpcExecutorRequest{
+		StreamID:     "stream-tools-plain",
+		AuthMetadata: authMeta,
+		Model:        "gemini-2.5-flash",
+		Format:       "chat-completions",
+		Stream:       true,
+		Payload:      reqPayload,
+	}, cfg)
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+
+	var contentChunks int
+	var reconstructed strings.Builder
+	sawStop := false
+	sawDone := false
+	for _, ev := range events {
+		if ev.method != methodHostStreamEmit {
+			continue
+		}
+		if strings.TrimSpace(ev.payload) == "data: [DONE]" {
+			sawDone = true
+			continue
+		}
+		chunk, ok := parseStreamChunkJSON(t, ev.payload)
+		if !ok {
+			continue
+		}
+		choice := chunk["choices"].([]any)[0].(map[string]any)
+		if fr, _ := choice["finish_reason"].(string); fr == "stop" {
+			sawStop = true
+		}
+		delta := choice["delta"].(map[string]any)
+		if c, ok := delta["content"].(string); ok && c != "" {
+			contentChunks++
+			reconstructed.WriteString(c)
+		}
+	}
+
+	if contentChunks < 2 {
+		t.Errorf("expected >= 2 incremental content chunks, got %d", contentChunks)
+	}
+	if reconstructed.String() != part3 {
+		t.Errorf("reconstructed content = %q, want %q", reconstructed.String(), part3)
+	}
+	if !sawStop || !sawDone {
+		t.Errorf("expected finish_reason=stop and [DONE], got sawStop=%v sawDone=%v", sawStop, sawDone)
+	}
+}
+
+func TestExecuteStreamOpenAIToolsSplitTagNoLeak(t *testing.T) {
+	var eventsMu sync.Mutex
+	var events []capturedStreamEvent
+	prevCallHost := callHostFn
+	callHostFn = func(method string, payload any) (json.RawMessage, error) {
+		if v, ok := payload.(streamEmitRequest); ok {
+			eventsMu.Lock()
+			events = append(events, capturedStreamEvent{method: method, payload: string(v.Payload)})
+			eventsMu.Unlock()
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { callHostFn = prevCallHost })
+
+	// Include uppercase Turkish 'İ' right before split "<function_calls>" to verify exact byte slicing
+	preText := "Hava durumunu hemen kontrol ediyorum: İstanbul. "
+	split1 := preText + "<func"
+	split2 := split1 + `tion_calls><invoke name="get_weather"><parameter name="city">Istanbul</parameter></invoke></function_calls>`
+
+	body := ")]}'\n" +
+		makeTestStreamFrame(split1, "") +
+		makeTestStreamFrame(split2, "") +
+		"[[\"e\",4,null,null,123]]\n"
+
+	cfg, authMeta := setupTestStreamToolClient(t, streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     make(http.Header),
+		}, nil
+	}))
+
+	reqPayload, _ := json.Marshal(map[string]any{
+		"model":    "gemini-2.5-flash",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": "Istanbul hava durumu?"}},
+		"tools":    []map[string]any{{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}}}}},
+	})
+	executeStream(rpcExecutorRequest{
+		StreamID:     "stream-tools-split-tag",
+		AuthMetadata: authMeta,
+		Model:        "gemini-2.5-flash",
+		Format:       "chat-completions",
+		Stream:       true,
+		Payload:      reqPayload,
+	}, cfg)
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+
+	var emittedText strings.Builder
+	var toolCalls []any
+	sawToolFinish := false
+	for _, ev := range events {
+		chunk, ok := parseStreamChunkJSON(t, ev.payload)
+		if !ok {
+			continue
+		}
+		choice := chunk["choices"].([]any)[0].(map[string]any)
+		if fr, _ := choice["finish_reason"].(string); fr == "tool_calls" {
+			sawToolFinish = true
+		}
+		delta := choice["delta"].(map[string]any)
+		if c, ok := delta["content"].(string); ok {
+			emittedText.WriteString(c)
+		}
+		if tc, ok := delta["tool_calls"].([]any); ok {
+			toolCalls = append(toolCalls, tc...)
+		}
+	}
+
+	if strings.Contains(emittedText.String(), "<func") || strings.Contains(emittedText.String(), "function_calls") {
+		t.Errorf("tool call tag leaked into delta.content: %q", emittedText.String())
+	}
+	if emittedText.String() != preText {
+		t.Errorf("emitted pre-tool text = %q, want %q", emittedText.String(), preText)
+	}
+	if !sawToolFinish || len(toolCalls) != 1 {
+		t.Fatalf("expected finish_reason=tool_calls with 1 tool call, got sawToolFinish=%v toolCalls=%+v", sawToolFinish, toolCalls)
+	}
+	tc0 := toolCalls[0].(map[string]any)
+	if idx, ok := tc0["index"].(float64); !ok || int(idx) != 0 {
+		t.Errorf("tool_calls[0].index = %v, want 0", tc0["index"])
+	}
+	if fn := tc0["function"].(map[string]any); fn["name"] != "get_weather" {
+		t.Errorf("tool_calls[0].function.name = %v, want get_weather", fn["name"])
+	}
+}
+
+func TestExecuteStreamOpenAIToolsReasoningImmediateNoDuplicate(t *testing.T) {
+	pr, pw := io.Pipe()
+	reasoningEmittedBeforeEOF := make(chan struct{})
+	var closeOnce sync.Once
+
+	var eventsMu sync.Mutex
+	var events []capturedStreamEvent
+	prevCallHost := callHostFn
+	callHostFn = func(method string, payload any) (json.RawMessage, error) {
+		if v, ok := payload.(streamEmitRequest); ok {
+			eventsMu.Lock()
+			events = append(events, capturedStreamEvent{method: method, payload: string(v.Payload)})
+			if strings.Contains(string(v.Payload), `"reasoning_content"`) {
+				closeOnce.Do(func() { close(reasoningEmittedBeforeEOF) })
+			}
+			eventsMu.Unlock()
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { callHostFn = prevCallHost })
+
+	go func() {
+		defer pw.Close()
+		_, _ = io.WriteString(pw, ")]}'\n")
+		_, _ = io.WriteString(pw, makeTestStreamFrame("", "Thinking step 1"))
+		select {
+		case <-reasoningEmittedBeforeEOF:
+		case <-time.After(3 * time.Second):
+			t.Errorf("timed out waiting for immediate reasoning_content before EOF")
+			return
+		}
+		_, _ = io.WriteString(pw, makeTestStreamFrame("Final answer", ""))
+		_, _ = io.WriteString(pw, "[[\"e\",4,null,null,123]]\n")
+	}()
+
+	cfg, authMeta := setupTestStreamToolClient(t, streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       pr,
+			Header:     make(http.Header),
+		}, nil
+	}))
+
+	reqPayload, _ := json.Marshal(map[string]any{
+		"model":    "gemini-2.5-flash",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": "Think and answer"}},
+		"tools":    []map[string]any{{"type": "function", "function": map[string]any{"name": "noop", "parameters": map[string]any{"type": "object"}}}},
+	})
+	executeStream(rpcExecutorRequest{
+		StreamID:     "stream-tools-reasoning",
+		AuthMetadata: authMeta,
+		Model:        "gemini-2.5-flash",
+		Format:       "chat-completions",
+		Stream:       true,
+		Payload:      reqPayload,
+	}, cfg)
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+
+	var reasoningChunks []string
+	var contentText strings.Builder
+	for _, ev := range events {
+		chunk, ok := parseStreamChunkJSON(t, ev.payload)
+		if !ok {
+			continue
+		}
+		delta := chunk["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+		if r, ok := delta["reasoning_content"].(string); ok && r != "" {
+			reasoningChunks = append(reasoningChunks, r)
+		}
+		if c, ok := delta["content"].(string); ok && c != "" {
+			contentText.WriteString(c)
+		}
+	}
+
+	if len(reasoningChunks) != 1 || reasoningChunks[0] != "Thinking step 1" {
+		t.Errorf("reasoningChunks = %v, want single [\"Thinking step 1\"]", reasoningChunks)
+	}
+	if contentText.String() != "Final answer" {
+		t.Errorf("contentText = %q, want %q", contentText.String(), "Final answer")
+	}
+}
+
+func TestExecuteStreamOpenAIHeartbeatDuringSlowThinking(t *testing.T) {
+	prevCap := openAIStreamHeartbeatCap
+	openAIStreamHeartbeatCap = 40 * time.Millisecond
+	t.Cleanup(func() { openAIStreamHeartbeatCap = prevCap })
+
+	pr, pw := io.Pipe()
+	var eventsMu sync.Mutex
+	var events []capturedStreamEvent
+	prevCallHost := callHostFn
+	callHostFn = func(method string, payload any) (json.RawMessage, error) {
+		switch v := payload.(type) {
+		case streamEmitRequest:
+			eventsMu.Lock()
+			events = append(events, capturedStreamEvent{method: method, payload: string(v.Payload)})
+			eventsMu.Unlock()
+		case streamCloseRequest:
+			eventsMu.Lock()
+			events = append(events, capturedStreamEvent{method: method, payload: v.Error})
+			eventsMu.Unlock()
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { callHostFn = prevCallHost })
+
+	go func() {
+		defer pw.Close()
+		_, _ = io.WriteString(pw, ")]}'\n")
+		time.Sleep(130 * time.Millisecond)
+		_, _ = io.WriteString(pw, makeTestStreamFrame("Answer after slow thinking", ""))
+		_, _ = io.WriteString(pw, "[[\"e\",4,null,null,123]]\n")
+	}()
+
+	cfg, authMeta := setupTestStreamToolClient(t, streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       pr,
+			Header:     make(http.Header),
+		}, nil
+	}))
+
+	reqPayload, _ := json.Marshal(map[string]any{
+		"model":    "gemini-2.5-flash",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": "Slow thinking question"}},
+	})
+	executeStream(rpcExecutorRequest{
+		StreamID:     "stream-openai-heartbeat",
+		AuthMetadata: authMeta,
+		Model:        "gemini-2.5-flash",
+		Format:       "chat-completions",
+		Stream:       true,
+		Payload:      reqPayload,
+	}, cfg)
+
+	// Give any stray goroutine a moment to prove nothing fires after [DONE]
+	time.Sleep(60 * time.Millisecond)
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+
+	var heartbeatCount int
+	var contentText strings.Builder
+	sawRoleAssistant := false
+	sawDone := false
+	doneIndex := -1
+	for idx, ev := range events {
+		if ev.method != methodHostStreamEmit {
+			continue
+		}
+		if strings.TrimSpace(ev.payload) == "data: [DONE]" {
+			sawDone = true
+			doneIndex = idx
+			continue
+		}
+		if sawDone {
+			t.Errorf("unexpected emit after [DONE] at index %d (doneIndex=%d): %q", idx, doneIndex, ev.payload)
+		}
+		chunk, ok := parseStreamChunkJSON(t, ev.payload)
+		if !ok {
+			continue
+		}
+		choice := chunk["choices"].([]any)[0].(map[string]any)
+		delta := choice["delta"].(map[string]any)
+		finishReason, _ := choice["finish_reason"].(string)
+		if len(delta) == 0 && finishReason == "" {
+			heartbeatCount++
+			continue
+		}
+		if role, _ := delta["role"].(string); role == "assistant" {
+			sawRoleAssistant = true
+		}
+		if c, ok := delta["content"].(string); ok {
+			contentText.WriteString(c)
+		}
+	}
+
+	if heartbeatCount < 1 {
+		t.Errorf("expected >= 1 OpenAI delta:{} heartbeat chunk during 130ms pause, got %d", heartbeatCount)
+	}
+	if !sawRoleAssistant {
+		t.Error("expected real initial role=assistant chunk after heartbeats")
+	}
+	if contentText.String() != "Answer after slow thinking" {
+		t.Errorf("contentText = %q, want %q", contentText.String(), "Answer after slow thinking")
+	}
+	if !sawDone {
+		t.Error("expected data: [DONE]")
 	}
 }

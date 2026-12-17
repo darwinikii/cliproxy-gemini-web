@@ -46,6 +46,10 @@ type geminiModel struct {
 	CapacityField int
 	ModelNumber   int
 	Aliases       []string
+	// Browser header fields
+	Language   string
+	BuildLabel string
+	Timezone   string
 }
 
 type ModelInfo struct {
@@ -75,12 +79,16 @@ var anonymousModels = map[string]struct {
 	Desc  string
 	Extra map[int]int
 }{
-	"gemini-auto":       {Mode: 4, Think: 4, Desc: "Auto model selection"},
-	"gemini-4-hydrogen": {Mode: 1, Think: 4, Desc: "Fast model (Gemini 4 Hydrogen)"},
-	"gemini-4-neon":     {Mode: 2, Think: 0, Desc: "Thinking model (Gemini 4 Neon)"},
-	"gemini-4-carbon":   {Mode: 3, Think: 4, Desc: "Pro model (Gemini 4 Carbon; requires cookie for real routing)"},
-	"gemini-flash-lite": {Mode: 6, Think: 4, Desc: "Lightweight fast model"},
+	// Mode numbers from otAQ7b GetUserStatus field[17] (ground truth):
+	// Auto=6, Hydrogen=1, Neon=3, Carbon=3
+	"gemini-auto":       {Mode: 6, Think: 4, Desc: "Auto model selection", Extra: map[int]int{}},
+	"gemini-4-hydrogen": {Mode: 1, Think: 4, Desc: "Fast model (Gemini 4 Hydrogen)", Extra: map[int]int{}},
+	"gemini-4-neon":     {Mode: 3, Think: 0, Desc: "Thinking model (Gemini 4 Neon)", Extra: map[int]int{}},
+	"gemini-4-carbon":   {Mode: 3, Think: 4, Desc: "Pro model (Gemini 4 Carbon; requires cookie for real routing)", Extra: map[int]int{79: 3}},
+	"gemini-flash-lite": {Mode: 6, Think: 4, Desc: "Lightweight fast model", Extra: map[int]int{}},
 }
+
+var advertisedAnonymousModels = []string{geminiAutoModelID}
 
 var anonymousModelAliases = map[string]string{
 	"gemini-3.7-flash":               "gemini-4-hydrogen",
@@ -103,10 +111,18 @@ func fetchGeminiModels(ctx context.Context, client *http.Client, token, cookieHe
 }
 
 func fetchGeminiModelsWithMeta(ctx context.Context, client *http.Client, token, cookieHeader, buildLabel, sessionID, language, generationID, authUser, baseBatchExecURL string) ([]geminiModel, []string, geminiAccountMeta, error) {
+	return fetchGeminiModelsRequest(ctx, client, token, cookieHeader, buildLabel, sessionID, language, generationID, authUser, baseBatchExecURL, false)
+}
+
+func fetchAnonymousGeminiModels(ctx context.Context, client *http.Client, buildLabel, sessionID, language, generationID, baseBatchExecURL string) ([]geminiModel, []string, geminiAccountMeta, error) {
+	return fetchGeminiModelsRequest(ctx, client, "", "", buildLabel, sessionID, language, generationID, "", baseBatchExecURL, true)
+}
+
+func fetchGeminiModelsRequest(ctx context.Context, client *http.Client, token, cookieHeader, buildLabel, sessionID, language, generationID, authUser, baseBatchExecURL string, allowAnonymous bool) ([]geminiModel, []string, geminiAccountMeta, error) {
 	if client == nil {
 		return nil, nil, geminiAccountMeta{}, errors.New("Gemini model discovery requires an HTTP client")
 	}
-	if token == "" || cookieHeader == "" {
+	if !allowAnonymous && (token == "" || cookieHeader == "") {
 		return nil, nil, geminiAccountMeta{}, errors.New("Gemini model discovery requires an authenticated session")
 	}
 	if language == "" {
@@ -129,8 +145,10 @@ func fetchGeminiModelsWithMeta(ctx context.Context, client *http.Client, token, 
 		query.Set("f.sid", sessionID)
 	}
 	form := url.Values{
-		"at":    {token},
 		"f.req": {`[[["otAQ7b","[]",null,"generic"]]]`},
+	}
+	if token != "" {
+		form.Set("at", token)
 	}
 	endpoint := geminiAccountURL(baseBatchExecURL, authUser) + "?" + query.Encode()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
@@ -140,7 +158,9 @@ func fetchGeminiModelsWithMeta(ctx context.Context, client *http.Client, token, 
 	for name, value := range DefaultHeaders {
 		request.Header.Set(name, value)
 	}
-	request.Header.Set("Cookie", cookieHeader)
+	if cookieHeader != "" {
+		request.Header.Set("Cookie", cookieHeader)
+	}
 	batchHeader := make([]any, 17)
 	batchHeader[0] = 1
 	batchHeader[8] = []int{4, 5, 6, 8}
@@ -167,15 +187,15 @@ func fetchGeminiModelsWithMeta(ctx context.Context, client *http.Client, token, 
 	if len(body) > maxModelResponseSize {
 		return nil, nil, geminiAccountMeta{}, errors.New("Gemini model discovery response is too large")
 	}
-	return parseGeminiModelsReportWithMeta(body)
+	return parseGeminiModelsReportWithMeta(body, language, buildLabel)
 }
 
 func parseGeminiModelsReport(body []byte) ([]geminiModel, []string, error) {
-	models, skipped, _, err := parseGeminiModelsReportWithMeta(body)
+	models, skipped, _, err := parseGeminiModelsReportWithMeta(body, "en", "")
 	return models, skipped, err
 }
 
-func parseGeminiModelsReportWithMeta(body []byte) ([]geminiModel, []string, geminiAccountMeta, error) {
+func parseGeminiModelsReportWithMeta(body []byte, language, buildLabel string) ([]geminiModel, []string, geminiAccountMeta, error) {
 	body = bytes.TrimSpace(body)
 	body = bytes.TrimPrefix(body, []byte(")]}'"))
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -268,11 +288,6 @@ func parseGeminiModelsReportWithMeta(body []byte) ([]geminiModel, []string, gemi
 				name += "-" + strings.ToLower(suffix)
 			}
 			rawNumber := geminiArrayValue(fields, 17)
-			if gated, _ := geminiArrayValue(fields, 7).(bool); gated {
-				if alt := geminiArrayValue(fields, 9); alt != nil {
-					rawNumber = alt
-				}
-			}
 			if rawNumber == nil {
 				rawNumber = geminiArrayValue(fields, 9)
 			}
@@ -285,7 +300,10 @@ func parseGeminiModelsReportWithMeta(body []byte) ([]geminiModel, []string, gemi
 					continue
 				}
 			}
-			thinkingLevels := []string{"low", "medium", "high"}
+			thinkingLevels := extractPolicyThinkingLevels(status, modelID)
+			if name == geminiAutoModelID {
+				thinkingLevels = nil
+			}
 			models = append(models, geminiModel{
 				ModelInfo: ModelInfo{
 					ID:                         name,
@@ -305,6 +323,9 @@ func parseGeminiModelsReportWithMeta(body []byte) ([]geminiModel, []string, gemi
 				CapacityField: capacityField,
 				ModelNumber:   modelNumber,
 				Aliases:       aliases,
+				Language:      language,
+				BuildLabel:    buildLabel,
+				Timezone:      "Europe/Istanbul", // default from browser capture
 			})
 			seen[modelID] = true
 			publicNames[name] = true
@@ -419,12 +440,15 @@ func resolveGeminiModel(requested string, models []geminiModel) (geminiModel, er
 	if len(models) == 0 {
 		return geminiModel{}, &ModelSelectionError{Message: "no Gemini models available; refresh the authenticated session", Unavailable: true}
 	}
-	requested = strings.ToLower(strings.TrimSpace(requested))
-	requested = strings.TrimPrefix(requested, "gemini-web/")
-	if requested == "" {
+	baseModel, _, _ := parseModelAndThinkingSuffix(requested)
+	baseModel = strings.ToLower(strings.TrimSpace(baseModel))
+	baseModel = strings.TrimPrefix(baseModel, "gemini-web/")
+	baseModel = strings.TrimPrefix(baseModel, "google/")
+	baseModel = strings.TrimPrefix(baseModel, "models/")
+	if baseModel == "" {
 		return models[0], nil
 	}
-	lookup := requested
+	lookup := baseModel
 	if lookup == "gemini-advanced" {
 		lookup = "gemini-pro"
 	}
@@ -502,42 +526,9 @@ func geminiInteger(value any) (int, bool) {
 }
 
 func resolveAnonymousModel(requested string, defaultModel string) (string, int, int, map[int]int, error) {
-	thinkOverride := 0
-	hasThinkOverride := false
-	if idx := strings.LastIndex(requested, "@think="); idx >= 0 {
-		thinkStr := requested[idx+7:]
-		requested = requested[:idx]
-		if val, err := strconv.Atoi(thinkStr); err == nil {
-			thinkOverride = val
-			hasThinkOverride = true
-		}
-	}
-	requested = strings.TrimPrefix(requested, "gemini-web/")
+	baseModel, thinkOverride, hasOverride := parseModelAndThinkingSuffix(requested)
+	requested = strings.TrimPrefix(baseModel, "gemini-web/")
 
-	// Map suffix to think override
-	if strings.HasSuffix(requested, ":high") || strings.HasSuffix(requested, "(high)") {
-		thinkOverride = 2
-		hasThinkOverride = true
-		requested = strings.TrimSuffix(requested, ":high")
-		requested = strings.TrimSuffix(requested, "(high)")
-	} else if strings.HasSuffix(requested, ":medium") || strings.HasSuffix(requested, "(medium)") {
-		thinkOverride = 4
-		hasThinkOverride = true
-		requested = strings.TrimSuffix(requested, ":medium")
-		requested = strings.TrimSuffix(requested, "(medium)")
-	} else if strings.HasSuffix(requested, ":low") || strings.HasSuffix(requested, "(low)") {
-		thinkOverride = 1
-		hasThinkOverride = true
-		requested = strings.TrimSuffix(requested, ":low")
-		requested = strings.TrimSuffix(requested, "(low)")
-	}
-
-	requested = strings.TrimSuffix(requested, ":low")
-	requested = strings.TrimSuffix(requested, ":medium")
-	requested = strings.TrimSuffix(requested, ":high")
-	requested = strings.TrimSuffix(requested, "(low)")
-	requested = strings.TrimSuffix(requested, "(medium)")
-	requested = strings.TrimSuffix(requested, "(high)")
 	if alias, ok := anonymousModelAliases[requested]; ok {
 		requested = alias
 	}
@@ -557,13 +548,14 @@ func resolveAnonymousModel(requested string, defaultModel string) (string, int, 
 	}
 	modeID := cfg.Mode
 	thinkMode := cfg.Think
-	if hasThinkOverride {
+	if hasOverride {
 		thinkMode = thinkOverride
 	}
 	return requested, modeID, thinkMode, cfg.Extra, nil
 }
 
 func thinkingLevelFromEffort(effort string) int {
+	effort = strings.ToLower(strings.TrimSpace(effort))
 	switch effort {
 	case "low", "minimal", "none":
 		return 1
@@ -572,7 +564,120 @@ func thinkingLevelFromEffort(effort string) int {
 	case "high", "xhigh", "max":
 		return 2
 	default:
-		return 4
+		return 0
+	}
+}
+
+func parseModelAndThinkingSuffix(raw string) (baseModel string, thinkOverride int, hasOverride bool) {
+	raw = strings.TrimSpace(raw)
+	baseModel = raw
+
+	// Check for @think=N suffix
+	if idx := strings.LastIndex(raw, "@think="); idx >= 0 {
+		thinkStr := raw[idx+7:]
+		baseModel = raw[:idx]
+		if val, err := strconv.Atoi(thinkStr); err == nil {
+			thinkOverride = val
+			hasOverride = true
+		}
+		return baseModel, thinkOverride, hasOverride
+	}
+
+	// Check for colon suffixes :low, :medium, :high (case-insensitive)
+	lower := strings.ToLower(raw)
+	if strings.HasSuffix(lower, ":high") {
+		thinkOverride = 2
+		hasOverride = true
+		baseModel = raw[:len(raw)-5]
+	} else if strings.HasSuffix(lower, ":medium") {
+		thinkOverride = 4
+		hasOverride = true
+		baseModel = raw[:len(raw)-7]
+	} else if strings.HasSuffix(lower, ":low") {
+		thinkOverride = 1
+		hasOverride = true
+		baseModel = raw[:len(raw)-4]
+	} else if strings.HasSuffix(lower, "(high)") {
+		thinkOverride = 2
+		hasOverride = true
+		baseModel = raw[:len(raw)-6]
+	} else if strings.HasSuffix(lower, "(medium)") {
+		thinkOverride = 4
+		hasOverride = true
+		baseModel = raw[:len(raw)-8]
+	} else if strings.HasSuffix(lower, "(low)") {
+		thinkOverride = 1
+		hasOverride = true
+		baseModel = raw[:len(raw)-5]
+	}
+
+	baseModel = strings.TrimSpace(baseModel)
+	return baseModel, thinkOverride, hasOverride
+}
+
+func extractPolicyThinkingLevels(status []any, modelID string) []string {
+	// gemini-auto (8c46e95b1a07cecc auth / cf41b0e0dd7d53e5 anon) does not use explicit thinking levels
+	if modelID == "gemini-auto" || modelID == "8c46e95b1a07cecc" || modelID == "cf41b0e0dd7d53e5" {
+		return nil
+	}
+
+	policyArr, ok := geminiArrayValue(status, 24).([]any)
+	if !ok || len(policyArr) == 0 {
+		return []string{"low", "medium", "high"}
+	}
+
+	// Check for thinking level numbers in nested policy arrays
+	// policyArr[0] is the policy string, subsequent entries may contain capability/thinking info
+	for i := 1; i < len(policyArr); i++ {
+		if nested, ok := policyArr[i].([]any); ok {
+			var levels []int
+			for _, v := range nested {
+				if num, valid := geminiInteger(v); valid {
+					levels = append(levels, num)
+				}
+			}
+			if len(levels) > 0 {
+				result := make([]string, 0, len(levels))
+				for _, lvl := range levels {
+					switch lvl {
+					case 1:
+						result = append(result, "low")
+					case 4:
+						result = append(result, "medium")
+					case 2:
+						result = append(result, "high")
+					}
+				}
+				if len(result) > 0 {
+					return result
+				}
+			}
+		}
+	}
+
+	return []string{"low", "medium", "high"}
+}
+
+func toPublicModelInfo(m geminiModel) ModelInfo {
+	thinkingLevels := m.Thinking.Levels
+	if len(thinkingLevels) == 0 && !strings.EqualFold(m.ID, geminiAutoModelID) {
+		thinkingLevels = []string{"low", "medium", "high"}
+	}
+	if thinkingLevels == nil {
+		thinkingLevels = []string{}
+	}
+	return ModelInfo{
+		ID:                         providerID + "/" + m.ID,
+		Object:                     "model",
+		OwnedBy:                    "google",
+		DisplayName:                m.DisplayName,
+		Name:                       m.ID,
+		Description:                m.Description,
+		SupportedGenerationMethods: []string{"chat-completions"},
+		UserDefined:                false,
+		Thinking: struct {
+			Levels []string `json:"Levels"`
+		}{Levels: thinkingLevels},
 	}
 }
 

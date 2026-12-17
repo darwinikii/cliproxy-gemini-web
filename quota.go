@@ -16,6 +16,7 @@ type GeminiUsagePool struct {
 	PoolType         string  `json:"poolType"`
 	PercentageUsed   float64 `json:"percentageUsed"`
 	RemainingCredits string  `json:"remainingCredits"`
+	TotalCredits     string  `json:"totalCredits,omitempty"`
 	GXU              *struct {
 		WindowRefreshesAt string `json:"windowRefreshesAt"`
 	} `json:"gxu,omitempty"`
@@ -24,6 +25,7 @@ type GeminiUsagePool struct {
 type GeminiUsageInfo struct {
 	SubscriptionTier string            `json:"subscriptionTier"`
 	Pools            []GeminiUsagePool `json:"pools"`
+	Throttled        bool              `json:"throttled,omitempty"`
 }
 
 func clamp01(v float64) float64 {
@@ -242,9 +244,19 @@ func parseGeminiUsageRPC(body []byte) (*GeminiUsageInfo, bool) {
 				if kind == 2 {
 					poolType = "GXU_WEEKLY"
 				}
+				rem, okRem := geminiFloat(geminiArrayValue(row, 0))
+				limit, okLimit := geminiFloat(geminiArrayValue(row, 6))
 				pool := GeminiUsagePool{
 					PoolType:       poolType,
 					PercentageUsed: pctUsed,
+				}
+				if okRem {
+					if okLimit && limit > 0 {
+						pool.RemainingCredits = fmt.Sprintf("%.0f/%.0f", rem, limit)
+						pool.TotalCredits = fmt.Sprintf("%.0f", limit)
+					} else {
+						pool.RemainingCredits = fmt.Sprintf("%.0f", rem)
+					}
 				}
 				if ts := extractRPCTimestamp(row); ts != "" {
 					pool.GXU = &struct {
@@ -267,9 +279,11 @@ func parseGeminiUsageRPC(body []byte) (*GeminiUsageInfo, bool) {
 			}
 		}
 		if len(pools) > 0 {
+			throttled, _ := geminiArrayValue(payload, 2).(bool)
 			return &GeminiUsageInfo{
 				SubscriptionTier: tierName,
 				Pools:            pools,
+				Throttled:        throttled,
 			}, true
 		}
 	}
@@ -357,9 +371,30 @@ func pruneQuotaStateLocked(state *accountQuotaState, now time.Time) {
 	}
 }
 
+func normalizeModelName(model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ""
+	}
+	model = strings.ToLower(model)
+	// Strip trailing thinking-level words
+	model = strings.TrimSuffix(model, " low")
+	model = strings.TrimSuffix(model, " medium")
+	model = strings.TrimSuffix(model, " high")
+	model = strings.TrimSuffix(model, " thinking")
+	model = strings.TrimSuffix(model, " max")
+	// Replace spaces with hyphens
+	model = strings.ReplaceAll(model, " ", "-")
+	// Prepend "gemini-" if not already present
+	if !strings.HasPrefix(model, "gemini-") {
+		model = "gemini-" + model
+	}
+	return model
+}
+
 func recordQuotaSuccess(clientKey, requestedModel, actualModel string, _ int) {
-	reqNorm := strings.TrimSpace(requestedModel)
-	actNorm := strings.TrimSpace(actualModel)
+	reqNorm := normalizeModelName(requestedModel)
+	actNorm := normalizeModelName(actualModel)
 	if reqNorm == "" || actNorm == "" ||
 		strings.EqualFold(reqNorm, geminiAutoModelID) ||
 		strings.EqualFold(reqNorm, actNorm) {
@@ -579,6 +614,52 @@ func isRateLimitError(err error) bool {
 		strings.Contains(msg, "rate limit") ||
 		strings.Contains(msg, "too many requests") ||
 		strings.Contains(msg, "quota")
+}
+
+// classifyBardError inspects the BardErrorInfo message and classifies the error type.
+// Returns (isAuth, isRateLimit, isTransient).
+func classifyBardError(err *bardError) (isAuth, isRateLimit, isTransient bool) {
+	if err == nil {
+		return false, false, false
+	}
+	msg := strings.ToLower(err.msg)
+
+	// Auth/session errors
+	if strings.Contains(msg, "snlm0e") ||
+		strings.Contains(msg, "1013") ||
+		strings.Contains(msg, "1033") ||
+		strings.Contains(msg, "unauthenticated") ||
+		strings.Contains(msg, "session") ||
+		strings.Contains(msg, "expired") ||
+		strings.Contains(msg, "invalid_at") {
+		isAuth = true
+		return
+	}
+
+	// Rate limit errors
+	if isRateLimitError(err) ||
+		strings.Contains(msg, "429") ||
+		strings.Contains(msg, "resource_exhausted") ||
+		strings.Contains(msg, "quota") ||
+		strings.Contains(msg, "capacity") {
+		isRateLimit = true
+		return
+	}
+
+	// Transient backend errors (5xx, unavailable, internal, timeout)
+	if strings.Contains(msg, "500") ||
+		strings.Contains(msg, "502") ||
+		strings.Contains(msg, "503") ||
+		strings.Contains(msg, "unavailable") ||
+		strings.Contains(msg, "internal") ||
+		strings.Contains(msg, "timeout") {
+		isTransient = true
+		return
+	}
+
+	// Default: treat other bard errors as transient for retry purposes
+	isTransient = true
+	return
 }
 
 func deriveTierName(capacity, capacityField int) string {

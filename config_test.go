@@ -18,14 +18,17 @@ func TestParsePluginConfig(t *testing.T) {
 			name: "empty config uses defaults",
 			yaml: "",
 			checkConfig: func(t *testing.T, cfg pluginConfig) {
-				if cfg.RefreshIntervalMinutes != 1440 {
-					t.Errorf("expected default refresh_interval_minutes=1440, got %d", cfg.RefreshIntervalMinutes)
+				if cfg.RefreshIntervalMinutes != 45 {
+					t.Errorf("expected default refresh_interval_minutes=45, got %d", cfg.RefreshIntervalMinutes)
 				}
 				if cfg.MaxRetries != 3 {
 					t.Errorf("expected default max_retries=3, got %d", cfg.MaxRetries)
 				}
 				if cfg.DefaultModel != "gemini-auto" {
 					t.Errorf("expected default default_model=gemini-auto, got %s", cfg.DefaultModel)
+				}
+				if cfg.GeminiBL != "boq_gemini-web-uiserver_20261207.02_p0" {
+					t.Errorf("expected default gemini_bl=boq_gemini-web-uiserver_20261207.02_p0, got %s", cfg.GeminiBL)
 				}
 				if cfg.ErrorReplies != nil {
 					t.Errorf("expected default ErrorReplies=nil, got %v", cfg.ErrorReplies)
@@ -47,6 +50,9 @@ func TestParsePluginConfig(t *testing.T) {
 				}
 				if cfg.SessionCacheSize != 512 {
 					t.Errorf("expected default session_cache_size=512, got %d", cfg.SessionCacheSize)
+				}
+				if cfg.AutoDeleteExpiredSessions != false {
+					t.Errorf("expected default auto_delete_expired_sessions=false, got %v", cfg.AutoDeleteExpiredSessions)
 				}
 			},
 		},
@@ -75,6 +81,7 @@ stream_keepalive_interval: "20s"
 session_idle_ttl: "8h"
 session_oneshot_ttl: "45m"
 session_cache_size: 256
+auto_delete_expired_sessions: true
 error_replies: |
   - "Custom error 1"
   - "Custom error 2"
@@ -150,6 +157,9 @@ error_replies: |
 				}
 				if cfg.SessionCacheSize != 256 {
 					t.Errorf("session_cache_size mismatch: %d", cfg.SessionCacheSize)
+				}
+				if !cfg.AutoDeleteExpiredSessions {
+					t.Error("auto_delete_expired_sessions should be true")
 				}
 			},
 		},
@@ -338,6 +348,7 @@ func TestConfigFieldsInRegistration(t *testing.T) {
 		"gemini_bl", "cookie_cache_dir", "error_replies",
 		"max_prompt_bytes", "max_prompt_action", "stream_keepalive_interval",
 		"session_idle_ttl", "session_oneshot_ttl", "session_cache_size",
+		"auto_delete_expired_sessions",
 	}
 
 	for _, name := range expectedFields {

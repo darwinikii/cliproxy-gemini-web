@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -75,6 +79,22 @@ func classifyExecutionError(err error) *pluginError {
 	if errors.Is(err, errGeminiErrorReply) {
 		return &pluginError{
 			Code:       "gemini_error_reply",
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadGateway,
+			Retryable:  true,
+		}
+	}
+	if errors.Is(err, errStreamStalled) {
+		return &pluginError{
+			Code:       "gemini_stream_stalled",
+			Message:    err.Error(),
+			HTTPStatus: http.StatusBadGateway,
+			Retryable:  true,
+		}
+	}
+	if strings.Contains(err.Error(), "status: 401") || strings.Contains(err.Error(), "status: 403") {
+		return &pluginError{
+			Code:       "gemini_auth_error",
 			Message:    err.Error(),
 			HTTPStatus: http.StatusBadGateway,
 			Retryable:  true,
@@ -277,20 +297,23 @@ func handleModelRoute(req modelRouteRequest) modelRouteResponse {
 		return modelRouteResponse{Handled: false}
 	}
 
+	// Parse thinking suffix for routing matching (keep original clean for TargetModel)
+	baseClean, _, _ := parseModelAndThinkingSuffix(clean)
+
 	known := false
-	if _, ok := anonymousModels[clean]; ok {
+	if _, ok := anonymousModels[baseClean]; ok {
 		known = true
-	} else if _, ok := anonymousModelAliases[clean]; ok {
+	} else if _, ok := anonymousModelAliases[baseClean]; ok {
 		known = true
 	} else {
 		for _, client := range getAllClients() {
 			for _, m := range client.ListModels() {
-				if strings.EqualFold(m.ID, clean) || strings.EqualFold(m.ModelID, clean) {
+				if strings.EqualFold(m.ID, baseClean) || strings.EqualFold(m.ModelID, baseClean) {
 					known = true
 					break
 				}
 				for _, alias := range m.Aliases {
-					if strings.EqualFold(alias, clean) {
+					if strings.EqualFold(alias, baseClean) {
 						known = true
 						break
 					}
@@ -320,7 +343,7 @@ func handleModelRoute(req modelRouteRequest) modelRouteResponse {
 		Handled:     true,
 		TargetKind:  "self",
 		Target:      target,
-		TargetModel: clean,
+		TargetModel: baseClean, // return base model (without thinking suffix) for CLIProxyAPI catalog matching
 		Reason:      "routed to cliproxy-gemini-web",
 	}
 }
@@ -408,15 +431,15 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			return nil, pError("invalid_request", "could not decode auth model request: "+err.Error(), 400)
 		}
 		rememberAuthDir(req.Host.AuthDir)
+		reconcileAccounts()
 		cfg, err := withAccount(currentConfig(), req.Metadata)
 		if err != nil {
 			return nil, err
 		}
-		models, _, ok := loadCatalog(cfg)
+		models, _, ok := loadCatalogWithAuth(cfg, req.Metadata)
 		if !ok {
 			return nil, pRetryableError("gemini_web_model_discovery_failed", "gemini-web listed no models for the process home", http.StatusServiceUnavailable)
 		}
-		reconcileAccounts()
 		return okEnvelope(modelResponse{Provider: providerID, Models: cloneModels(models)})
 
 	case methodModelRoute:
@@ -625,6 +648,17 @@ func nonEmpty(s, fallback string) string {
 	return fallback
 }
 
+// extractModelFromPayload extracts the "model" field from a JSON request payload.
+func extractModelFromPayload(payload []byte) string {
+	var req struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(req.Model)
+}
+
 func withAccount(cfg pluginConfig, authMetadata map[string]any) (pluginConfig, error) {
 	if authMetadata == nil {
 		return cfg, nil
@@ -651,42 +685,45 @@ func withAccount(cfg pluginConfig, authMetadata map[string]any) (pluginConfig, e
 }
 
 func loadCatalog(cfg pluginConfig) ([]ModelInfo, []string, bool) {
-	clients := getAllClients()
-	if len(clients) == 0 {
-		client, err := getOrCreateClient(cfg, nil)
-		if err != nil {
-			return nil, nil, false
-		}
-		ctx := context.Background()
-		if err := client.Init(ctx); err != nil {
-			return nil, nil, false
-		}
-		clients = getAllClients()
+	return loadCatalogWithAuth(cfg, nil)
+}
+
+func loadCatalogWithAuth(cfg pluginConfig, authMetadata map[string]any) ([]ModelInfo, []string, bool) {
+	client, err := getOrCreateClient(cfg, authMetadata)
+	if err != nil || client == nil {
+		return nil, nil, false
 	}
+	if len(client.ListModels()) == 0 {
+		initCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := client.Init(initCtx)
+		cancel()
+		if err != nil && !cfg.AllowAnonymous {
+			return nil, nil, false
+		}
+	}
+	clients := map[string]*Client{"selected": client}
 
 	var allModels []ModelInfo
+	seenModelIDs := make(map[string]bool)
 	for _, client := range clients {
 		for _, m := range client.ListModels() {
-			allModels = append(allModels, ModelInfo{
-				ID:                         providerID + "/" + m.ID,
-				Object:                     "model",
-				OwnedBy:                    "google",
-				DisplayName:                m.DisplayName,
-				Name:                       m.ID,
-				Description:                m.Description,
-				SupportedGenerationMethods: []string{"chat-completions"},
-				UserDefined:                false,
-				Thinking: struct {
-					Levels []string `json:"Levels"`
-				}{Levels: []string{"low", "medium", "high"}},
-			})
+			modelID := providerID + "/" + m.ID
+			if seenModelIDs[modelID] {
+				continue
+			}
+			allModels = append(allModels, toPublicModelInfo(m))
+			seenModelIDs[modelID] = true
 		}
 	}
 
-	if cfg.AllowAnonymous {
-		for name := range anonymousModels {
+	if cfg.AllowAnonymous && len(allModels) == 0 {
+		for _, name := range advertisedAnonymousModels {
+			modelID := providerID + "/" + name
+			if seenModelIDs[modelID] {
+				continue
+			}
 			allModels = append(allModels, ModelInfo{
-				ID:                         providerID + "/" + name,
+				ID:                         modelID,
 				Object:                     "model",
 				OwnedBy:                    "google",
 				DisplayName:                name,
@@ -696,8 +733,9 @@ func loadCatalog(cfg pluginConfig) ([]ModelInfo, []string, bool) {
 				UserDefined:                false,
 				Thinking: struct {
 					Levels []string `json:"Levels"`
-				}{Levels: []string{"low", "medium", "high"}},
+				}{Levels: []string{}},
 			})
+			seenModelIDs[modelID] = true
 		}
 	}
 
@@ -708,7 +746,56 @@ func loadCatalog(cfg pluginConfig) ([]ModelInfo, []string, bool) {
 }
 
 func reconcileAccounts() {
-	// No-op for now; clients are managed by the pool
+	authDir := currentAuthDir()
+	if authDir == "" {
+		cleanupClientPool(nil, maxClientPoolSize)
+		return
+	}
+	entries, err := os.ReadDir(authDir)
+	if err != nil {
+		cleanupClientPool(nil, maxClientPoolSize)
+		return
+	}
+
+	cfg := currentConfig()
+	activeKeys := make(map[string]bool)
+	if cfg.Cookies != "" || cfg.Secure1PSID != "" {
+		activeKeys[getClientKey(cfg, nil)] = true
+	}
+	if cfg.AllowAnonymous {
+		activeKeys["anonymous"] = true
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(authDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var meta map[string]any
+		if json.Unmarshal(data, &meta) != nil || meta == nil {
+			continue
+		}
+		if typ, _ := meta["type"].(string); !strings.EqualFold(typ, providerID) {
+			continue
+		}
+		if disabled, _ := meta["disabled"].(bool); disabled {
+			continue
+		}
+		if anonymous, _ := meta["anonymous"].(bool); anonymous {
+			activeKeys["anonymous"] = true
+			continue
+		}
+		accountCfg, err := withAccount(cfg, meta)
+		if err != nil {
+			continue
+		}
+		activeKeys[getClientKey(accountCfg, meta)] = true
+	}
+
+	cleanupClientPool(activeKeys, maxClientPoolSize)
 }
 
 func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
@@ -722,7 +809,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	}
 
 	// Decode and validate request using detected protocol
-	protocol := normalizeProtocol(req.Format, req.SourceFormat)
+	protocol := detectProtocol(req.Format, req.SourceFormat, req.Payload)
 	chatReq, err := decodeExecutorRequest(protocol, req.Payload, req.Model, cfg.DefaultModel)
 	if err != nil {
 		return executorResponse{}, err
@@ -760,7 +847,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, err
 	}
 
-	uploadedFiles, err := client.uploadRequestFiles(ctx, files, client.cookieHeader)
+	uploadedFiles, err := client.uploadRequestFiles(ctx, files, client.CookieHeader())
 	if err != nil {
 		return executorResponse{}, err
 	}
@@ -771,7 +858,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 				prompt = fallbackPrompt
 			}
 		} else {
-			if stagedUploaded, stageErr := client.uploadRequestFiles(ctx, []uploadInput{*staged}, client.cookieHeader); stageErr == nil {
+			if stagedUploaded, stageErr := client.uploadRequestFiles(ctx, []uploadInput{*staged}, client.CookieHeader()); stageErr == nil {
 				uploadedFiles = append(uploadedFiles, stagedUploaded...)
 			} else if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, false, cfg.MaxPromptBytes, "trim"); fbErr == nil {
 				prompt = fallbackPrompt
@@ -790,6 +877,17 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	cfgModel := chatReq.Model
 	if cfgModel == "" {
 		cfgModel = cfg.DefaultModel
+	}
+	// If the original request payload contains a model with a thinking suffix (e.g., "gemini-auto:high"),
+	// prefer it over the decoded chatReq.Model so the suffix reaches resolveGeminiModel / thinking logic.
+	if rawPayloadModel := extractModelFromPayload(req.Payload); rawPayloadModel != "" {
+		if _, _, hasSuffix := parseModelAndThinkingSuffix(rawPayloadModel); hasSuffix {
+			// Strip known prefixes before using as cfgModel
+			cfgModel = strings.TrimPrefix(rawPayloadModel, "gemini-web/")
+			cfgModel = strings.TrimPrefix(cfgModel, "google/")
+			cfgModel = strings.TrimPrefix(cfgModel, "models/")
+			cfgModel = strings.TrimSpace(cfgModel)
+		}
 	}
 
 	var extra map[int]int
@@ -831,7 +929,13 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 			return executorResponse{}, err
 		}
 		model = resolvedModel
-		thinkingLevel = thinkingLevelFromEffort(chatReq.ReasoningEffort)
+		// Parse thinking suffix from model name with priority: suffix > ReasoningEffort > config > default(4)
+		_, suffixThink, hasSuffix := parseModelAndThinkingSuffix(cfgModel)
+		if hasSuffix {
+			thinkingLevel = suffixThink
+		} else {
+			thinkingLevel = thinkingLevelFromEffort(chatReq.ReasoningEffort)
+		}
 		if thinkingLevel == 0 {
 			thinkingLevel = thinkingLevelFromEffort(cfg.ReasoningEffort)
 		}
@@ -850,6 +954,8 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	var finalUsage map[string]int
 	var finalCid, finalRid, finalRcid string
 	var lastErr error
+	var actualModel string
+	refreshedSessionOnce := false
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if attempt > 1 {
@@ -861,15 +967,34 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 			}
 		}
 
-		finalText, finalReasoning, _, finalUsage, finalCid, finalRid, finalRcid, lastErr = executeGeminiNonStream(ctx, client, prompt, model, thinkingLevel, metadata, uploadedFiles, temporary, extra)
+		finalText, finalReasoning, _, finalUsage, finalCid, finalRid, finalRcid, actualModel, lastErr = executeGeminiNonStream(ctx, client, prompt, model, thinkingLevel, metadata, uploadedFiles, temporary, extra)
 		if lastErr == nil {
 			break
 		}
+
+		// Smart BardErrorInfo classification & recovery
 		var bardErr *bardError
 		if errors.As(lastErr, &bardErr) {
-			if isRateLimitError(bardErr) {
-				recordQuotaRateLimit(clientKey, model.ID, 0)
+			isAuth, isRateLimit, isTransient := classifyBardError(bardErr)
+			if isAuth && !refreshedSessionOnce && !client.anonymous {
+				refreshedSessionOnce = true
+				if err := client.refreshSessionToken(ctx); err == nil {
+					// Re-init client after session refresh
+					ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
+					_ = client.Init(ctxInit)
+					cancel()
+					continue // retry once with refreshed session
+				}
 			}
+			if isRateLimit {
+				recordQuotaRateLimit(clientKey, model.ID, 0)
+				return executorResponse{}, pRetryableError("gemini_rate_limit", bardErr.Error(), http.StatusTooManyRequests)
+			}
+			if isTransient {
+				// Retry with backoff on transient errors
+				continue
+			}
+			// Non-retryable bard error
 			return executorResponse{}, pRetryableError("gemini_error", bardErr.Error(), http.StatusBadGateway)
 		}
 		if errors.Is(lastErr, errGeminiErrorReply) {
@@ -878,6 +1003,22 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		var netErr net.Error
 		if errors.As(lastErr, &netErr) && netErr.Timeout() {
 			continue
+		}
+		if strings.Contains(lastErr.Error(), "status: 401") && !refreshedSessionOnce && !client.anonymous {
+			refreshedSessionOnce = true
+			client.mu.Lock()
+			client.healthy = false
+			client.mu.Unlock()
+			ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
+			initErr := client.Init(ctxInit)
+			cancel()
+			if initErr == nil {
+				if attempt == maxRetries {
+					attempt--
+				}
+				continue
+			}
+			break
 		}
 		if strings.Contains(lastErr.Error(), "status: 429") || strings.Contains(lastErr.Error(), "status: 502") || strings.Contains(lastErr.Error(), "status: 503") {
 			if strings.Contains(lastErr.Error(), "status: 429") {
@@ -898,6 +1039,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	if len(chatReq.Tools) > 0 && tcMode != "none" {
 		toolCalls, finalText, _ = parseToolCallsWithSchema(finalText, chatReq.Tools)
 	}
+	finalText = stripPromptTagHallucinations(finalText)
 	if len(toolCalls) == 0 {
 		finalText = cleanJSONResponse(finalText, chatReq.ResponseFormat)
 		finalText = applyStopSequences(finalText, chatReq.Stop)
@@ -922,11 +1064,26 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, emptyResponseError(len(prompt))
 	}
 
+	// Consistent usage estimation: if finalUsage is nil, estimate from prompt/completion
+	if finalUsage == nil {
+		promptToks := estimateTokens(prompt)
+		compToks := estimateTokens(finalText + finalReasoning)
+		finalUsage = map[string]int{
+			"prompt_tokens":     promptToks,
+			"completion_tokens": compToks,
+			"total_tokens":      promptToks + compToks,
+		}
+	} else if finalUsage["prompt_tokens"] == 0 && prompt != "" {
+		// If usage exists but prompt_tokens is 0, estimate it
+		finalUsage["prompt_tokens"] = estimateTokens(prompt)
+		finalUsage["total_tokens"] = finalUsage["prompt_tokens"] + finalUsage["completion_tokens"]
+	}
+
 	totalTokens := 0
 	if finalUsage != nil {
 		totalTokens = finalUsage["total_tokens"]
 	}
-	recordQuotaSuccess(clientKey, model.ID, model.ID, totalTokens)
+	recordQuotaSuccess(clientKey, model.ID, actualModel, totalTokens)
 
 	conversationID := ""
 	if finalCid != "" || finalRid != "" || finalRcid != "" {
@@ -956,9 +1113,13 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, err
 	}
 
+	respHeaders := http.Header{"Content-Type": []string{"application/json"}}
+	if actualModel != "" {
+		respHeaders["X-Gemini-Actual-Model"] = []string{actualModel}
+	}
 	return executorResponse{
 		Payload: payload,
-		Headers: http.Header{"Content-Type": []string{"application/json"}},
+		Headers: respHeaders,
 	}, nil
 }
 
@@ -966,7 +1127,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	authMetadata := req.AuthMetadata
 	streamID := req.StreamID
 
-	protocol := normalizeProtocol(req.Format, req.SourceFormat)
+	protocol := detectProtocol(req.Format, req.SourceFormat, req.Payload)
 	chatReq, err := decodeExecutorRequest(protocol, req.Payload, req.Model, cfg.DefaultModel)
 	if err != nil {
 		pe := asPluginError(err)
@@ -1049,7 +1210,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		return
 	}
 
-	uploadedFiles, err := client.uploadRequestFiles(ctx, files, client.cookieHeader)
+	uploadedFiles, err := client.uploadRequestFiles(ctx, files, client.CookieHeader())
 	if err != nil {
 		closeReq := streamCloseRequest{
 			StreamID: streamID,
@@ -1071,7 +1232,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 				prompt = fallbackPrompt
 			}
 		} else {
-			if stagedUploaded, stageErr := client.uploadRequestFiles(ctx, []uploadInput{*staged}, client.cookieHeader); stageErr == nil {
+			if stagedUploaded, stageErr := client.uploadRequestFiles(ctx, []uploadInput{*staged}, client.CookieHeader()); stageErr == nil {
 				uploadedFiles = append(uploadedFiles, stagedUploaded...)
 			} else if fallbackPrompt, fbErr := applyPromptBudget(chatReq, matchedIdx, false, cfg.MaxPromptBytes, "trim"); fbErr == nil {
 				prompt = fallbackPrompt
@@ -1090,6 +1251,17 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	cfgModel := chatReq.Model
 	if cfgModel == "" {
 		cfgModel = cfg.DefaultModel
+	}
+	// If the original request payload contains a model with a thinking suffix (e.g., "gemini-auto:high"),
+	// prefer it over the decoded chatReq.Model so the suffix reaches resolveGeminiModel / thinking logic.
+	if rawPayloadModel := extractModelFromPayload(req.Payload); rawPayloadModel != "" {
+		if _, _, hasSuffix := parseModelAndThinkingSuffix(rawPayloadModel); hasSuffix {
+			// Strip known prefixes before using as cfgModel
+			cfgModel = strings.TrimPrefix(rawPayloadModel, "gemini-web/")
+			cfgModel = strings.TrimPrefix(cfgModel, "google/")
+			cfgModel = strings.TrimPrefix(cfgModel, "models/")
+			cfgModel = strings.TrimSpace(cfgModel)
+		}
 	}
 
 	var extra map[int]int
@@ -1173,7 +1345,13 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			return
 		}
 		model = resolvedModel
-		thinkingLevel = thinkingLevelFromEffort(chatReq.ReasoningEffort)
+		// Parse thinking suffix from model name with priority: suffix > ReasoningEffort > config > default(4)
+		_, suffixThink, hasSuffix := parseModelAndThinkingSuffix(cfgModel)
+		if hasSuffix {
+			thinkingLevel = suffixThink
+		} else {
+			thinkingLevel = thinkingLevelFromEffort(chatReq.ReasoningEffort)
+		}
 		if thinkingLevel == 0 {
 			thinkingLevel = thinkingLevelFromEffort(cfg.ReasoningEffort)
 		}
@@ -1189,7 +1367,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	}
 
 	hasTools := len(chatReq.Tools) > 0
-	bufferForProtocol := hasTools || protocol != protocolChatCompletions
+	bufferForProtocol := hasTools && protocol != protocolChatCompletions
 
 	var keepaliveInterval time.Duration
 	if v := strings.TrimSpace(cfg.StreamKeepaliveInterval); v != "" && v != "0" && v != "0s" {
@@ -1198,18 +1376,80 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		}
 	}
 
+	var emitMu sync.Mutex
+	var lastEmitNano atomic.Int64
+	lastEmitNano.Store(time.Now().UnixNano())
+	var initialChunkSent atomic.Bool
+	var keepaliveStopped atomic.Bool
 	var keepaliveWG sync.WaitGroup
 	var keepaliveStop chan struct{}
 	var keepaliveStopOnce sync.Once
 	stopKeepalive := func() {
 		keepaliveStopOnce.Do(func() {
+			keepaliveStopped.Store(true)
 			if keepaliveStop != nil {
 				close(keepaliveStop)
 				keepaliveWG.Wait()
 			}
 		})
 	}
-	if bufferForProtocol && keepaliveInterval > 0 {
+
+	// Single stream ID and created timestamp for the entire stream
+	streamIDForChunks := fmt.Sprintf("chatcmpl-%s", generateShortID())
+	streamCreated := time.Now().Unix()
+
+	emitStreamPayload := func(payload []byte) {
+		emitMu.Lock()
+		_, _ = callHostFn(methodHostStreamEmit, streamEmitRequest{
+			StreamID: streamID,
+			Payload:  payload,
+		})
+		lastEmitNano.Store(time.Now().UnixNano())
+		emitMu.Unlock()
+	}
+
+	if protocol == protocolChatCompletions && keepaliveInterval > 0 {
+		heartbeatInterval := keepaliveInterval
+		if openAIStreamHeartbeatCap > 0 && heartbeatInterval > openAIStreamHeartbeatCap {
+			heartbeatInterval = openAIStreamHeartbeatCap
+		}
+		keepaliveStop = make(chan struct{})
+		keepaliveWG.Add(1)
+		go func() {
+			defer keepaliveWG.Done()
+			ticker := time.NewTicker(heartbeatInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-keepaliveStop:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if keepaliveStopped.Load() {
+						return
+					}
+					if time.Since(time.Unix(0, lastEmitNano.Load())) < heartbeatInterval {
+						continue
+					}
+					emitMu.Lock()
+					if keepaliveStopped.Load() || time.Since(time.Unix(0, lastEmitNano.Load())) < heartbeatInterval {
+						emitMu.Unlock()
+						continue
+					}
+					hbChunk, err := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", "", nil, "", false, streamCreated)
+					if err == nil {
+						_, _ = callHostFn(methodHostStreamEmit, streamEmitRequest{
+							StreamID: streamID,
+							Payload:  []byte("data: " + string(hbChunk) + "\n\n"),
+						})
+						lastEmitNano.Store(time.Now().UnixNano())
+					}
+					emitMu.Unlock()
+				}
+			}
+		}()
+	} else if bufferForProtocol && keepaliveInterval > 0 {
 		keepaliveStop = make(chan struct{})
 		keepaliveWG.Add(1)
 		go func() {
@@ -1223,28 +1463,84 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					_, _ = callHost(methodHostStreamEmit, streamEmitRequest{
+					if keepaliveStopped.Load() || initialChunkSent.Load() {
+						return
+					}
+					emitMu.Lock()
+					if keepaliveStopped.Load() || initialChunkSent.Load() {
+						emitMu.Unlock()
+						return
+					}
+					_, _ = callHostFn(methodHostStreamEmit, streamEmitRequest{
 						StreamID: streamID,
 						Payload:  []byte(": keepalive\n\n"),
 					})
+					lastEmitNano.Store(time.Now().UnixNano())
+					emitMu.Unlock()
 				}
 			}
 		}()
 	}
 	defer stopKeepalive()
 
-	// Single stream ID and created timestamp for the entire stream
-	streamIDForChunks := fmt.Sprintf("chatcmpl-%s", generateShortID())
-	streamCreated := time.Now().Unix()
-
 	// Buffers for tool calls and content (outside retry loop)
 	var contentBuffer strings.Builder
 	var reasoningBuffer strings.Builder
+	var emittedContent strings.Builder
 
 	var streamText, streamReasoning string
 	var finalUsage map[string]int
 	var finalCid, finalRid, finalRcid string
 	var lastErr error
+	var actualModel string
+	refreshedSessionOnce := false
+	everEmittedDelta := false
+
+	// Incremental streaming state
+	streamStarted := false
+	emittedAnyDelta := false
+	sentInitialRole := false
+	streamedReasoning := false
+	pendingContent := ""
+	toolTagDetected := false
+	// Anthropic-specific state
+	anthropicBlockIdx := 0
+	thinkingStarted := false
+	thinkingStopped := false
+	textStarted := false
+	textBlockIdx := 0
+	thinkingBlockIdx := 0
+
+	emitChatRoleIfNeeded := func() {
+		if sentInitialRole {
+			return
+		}
+		initialChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", "", nil, "", true, streamCreated)
+		emitStreamPayload([]byte("data: " + string(initialChunk) + "\n\n"))
+		sentInitialRole = true
+		everEmittedDelta = true
+		initialChunkSent.Store(true)
+	}
+
+	emitChatDelta := func(contentChunkText, reasoningChunkText string) {
+		if contentChunkText == "" && reasoningChunkText == "" {
+			return
+		}
+		emitChatRoleIfNeeded()
+		chunk, err := buildOpenAIStreamChunk(streamIDForChunks, model.ID, contentChunkText, reasoningChunkText, "", nil, "", false, streamCreated)
+		if err != nil {
+			return
+		}
+		emitStreamPayload([]byte("data: " + string(chunk) + "\n\n"))
+		emittedAnyDelta = true
+		everEmittedDelta = true
+		if contentChunkText != "" {
+			emittedContent.WriteString(contentChunkText)
+		}
+		if reasoningChunkText != "" {
+			streamedReasoning = true
+		}
+	}
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if attempt > 1 {
@@ -1262,7 +1558,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 						HTTPStatus: 499,
 					},
 				}
-				_, _ = callHost(methodHostStreamClose, closeReq)
+				_, _ = callHostFn(methodHostStreamClose, closeReq)
 				return
 			}
 		}
@@ -1270,37 +1566,158 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		// Reset buffers for each attempt
 		contentBuffer.Reset()
 		reasoningBuffer.Reset()
+		emittedContent.Reset()
+		// Reset incremental state for retry
+		streamStarted = false
+		emittedAnyDelta = false
+		sentInitialRole = false
+		streamedReasoning = false
+		pendingContent = ""
+		toolTagDetected = false
+		anthropicBlockIdx = 0
+		thinkingStarted = false
+		thinkingStopped = false
+		textStarted = false
+		textBlockIdx = 0
+		thinkingBlockIdx = 0
 
 		var streamErr error
 
-		streamText, streamReasoning, _, finalUsage, finalCid, finalRid, finalRcid, streamErr = executeGeminiStream(ctx, client, prompt, model, thinkingLevel, metadata, uploadedFiles, temporary, extra, func(contentDelta, reasoningDelta string) {
+		streamText, streamReasoning, _, finalUsage, finalCid, finalRid, finalRcid, actualModel, streamErr = executeGeminiStream(ctx, client, prompt, model, thinkingLevel, metadata, uploadedFiles, temporary, extra, func(contentDelta, reasoningDelta string) {
 			if bufferForProtocol {
 				contentBuffer.WriteString(contentDelta)
 				reasoningBuffer.WriteString(reasoningDelta)
-				// Don't emit during tool-call or non-chat-completions protocol buffering
+				// Don't emit during tool-call buffering
 				return
 			}
 
-			// Emit incremental deltas for non-tool-call streams
-			chunk, err := buildOpenAIStreamChunk(streamIDForChunks, model.ID, contentDelta, reasoningDelta, "", nil, "", false, streamCreated)
-			if err != nil {
+			if protocol == protocolChatCompletions && hasTools {
+				contentBuffer.WriteString(contentDelta)
+				reasoningBuffer.WriteString(reasoningDelta)
+
+				if reasoningDelta != "" {
+					emitChatDelta("", reasoningDelta)
+				}
+				if contentDelta != "" && !toolTagDetected {
+					pendingContent += contentDelta
+					if idx := findToolStreamGuardMarker(pendingContent); idx >= 0 {
+						prefix := pendingContent[:idx]
+						if prefix != "" {
+							emitChatDelta(prefix, "")
+						}
+						pendingContent = pendingContent[idx:]
+						toolTagDetected = true
+					} else if emitLen := safeUTF8PrefixLen(pendingContent, toolStreamGuardTailBytes); emitLen > 0 {
+						emitChatDelta(pendingContent[:emitLen], "")
+						pendingContent = pendingContent[emitLen:]
+					}
+				}
 				return
 			}
-			// Wrap in SSE format
-			emitReq := streamEmitRequest{
-				StreamID: streamID,
-				Payload:  []byte("data: " + string(chunk) + "\n\n"),
+
+			// Real-time incremental streaming for non-tool-call paths
+			if contentDelta != "" || reasoningDelta != "" {
+				emittedAnyDelta = true
+				everEmittedDelta = true
 			}
-			_, _ = callHost(methodHostStreamEmit, emitReq)
+
+			switch protocol {
+			case protocolAnthropic:
+				if !streamStarted {
+					inTok := estimateTokens(prompt)
+					emitAnthropicStreamStart(streamID, model.ID, inTok)
+					streamStarted = true
+					everEmittedDelta = true
+					initialChunkSent.Store(true)
+				}
+				if reasoningDelta != "" {
+					if !thinkingStarted {
+						emitAnthropicStreamBlockStart(streamID, anthropicBlockIdx, "thinking")
+						thinkingBlockIdx = anthropicBlockIdx
+						anthropicBlockIdx++
+						thinkingStarted = true
+					}
+					emitAnthropicStreamBlockDelta(streamID, thinkingBlockIdx, "thinking_delta", reasoningDelta)
+				}
+				if contentDelta != "" {
+					if thinkingStarted && !thinkingStopped {
+						emitAnthropicStreamBlockStop(streamID, thinkingBlockIdx)
+						thinkingStopped = true
+					}
+					if !textStarted {
+						emitAnthropicStreamBlockStart(streamID, anthropicBlockIdx, "text")
+						textBlockIdx = anthropicBlockIdx
+						anthropicBlockIdx++
+						textStarted = true
+					}
+					emitAnthropicStreamBlockDelta(streamID, textBlockIdx, "text_delta", contentDelta)
+				}
+
+			case protocolResponses:
+				if !streamStarted {
+					emitResponsesStreamStart(streamID, model.ID)
+					streamStarted = true
+					everEmittedDelta = true
+					initialChunkSent.Store(true)
+				}
+				if contentDelta != "" {
+					emitResponsesStreamDelta(streamID, contentDelta)
+				}
+
+			case protocolGemini:
+				streamStarted = true
+				everEmittedDelta = true
+				initialChunkSent.Store(true)
+				emitGeminiNativeStreamDelta(streamID, contentDelta, reasoningDelta)
+
+			default: // protocolChatCompletions
+				emitChatRoleIfNeeded()
+				if contentDelta != "" || reasoningDelta != "" {
+					emitChatDelta(contentDelta, reasoningDelta)
+				}
+			}
 		})
 		if streamErr == nil {
 			break
 		}
+
+		// Smart BardErrorInfo classification & recovery
 		var bardErr *bardError
 		if errors.As(streamErr, &bardErr) {
-			if isRateLimitError(bardErr) {
-				recordQuotaRateLimit(clientKey, model.ID, 0)
+			isAuth, isRateLimit, isTransient := classifyBardError(bardErr)
+			if isAuth && !refreshedSessionOnce && !client.anonymous && !everEmittedDelta {
+				refreshedSessionOnce = true
+				if err := client.refreshSessionToken(ctx); err == nil {
+					// Re-init client after session refresh
+					ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
+					_ = client.Init(ctxInit)
+					cancel()
+					continue // retry once with refreshed session
+				}
 			}
+			if isRateLimit {
+				recordQuotaRateLimit(clientKey, model.ID, 0)
+				stopKeepalive()
+				closeReq := streamCloseRequest{
+					StreamID: streamID,
+					Error:    bardErr.Error(),
+					ErrorDetail: &envelopeError{
+						Code:              "gemini_rate_limit",
+						Message:           bardErr.Error(),
+						Retryable:         true,
+						HTTPStatus:        http.StatusTooManyRequests,
+						RetryAfterSeconds: 30,
+					},
+				}
+				_, _ = callHost(methodHostStreamClose, closeReq)
+				return
+			}
+			if isTransient && !emittedAnyDelta && !everEmittedDelta {
+				// Retry with backoff on transient errors (only if no deltas emitted)
+				lastErr = streamErr
+				continue
+			}
+			// Non-retryable bard error or emitted deltas on transient error
 			stopKeepalive()
 			closeReq := streamCloseRequest{
 				StreamID: streamID,
@@ -1325,9 +1742,31 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			lastErr = streamErr
 			continue
 		}
+		if strings.Contains(streamErr.Error(), "status: 401") && !refreshedSessionOnce && !client.anonymous && !everEmittedDelta && !emittedAnyDelta && !streamStarted && !sentInitialRole {
+			refreshedSessionOnce = true
+			client.mu.Lock()
+			client.healthy = false
+			client.mu.Unlock()
+			ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
+			initErr := client.Init(ctxInit)
+			cancel()
+			lastErr = streamErr
+			if initErr == nil {
+				if attempt == maxRetries {
+					attempt--
+				}
+				continue
+			}
+			break
+		}
 		if strings.Contains(streamErr.Error(), "status: 429") || strings.Contains(streamErr.Error(), "status: 502") || strings.Contains(streamErr.Error(), "status: 503") {
 			if strings.Contains(streamErr.Error(), "status: 429") {
 				recordQuotaRateLimit(clientKey, model.ID, 0)
+			}
+			// If we already emitted deltas, don't retry (would cause duplicate content)
+			if emittedAnyDelta || everEmittedDelta {
+				lastErr = streamErr
+				break
 			}
 			lastErr = streamErr
 			continue
@@ -1345,7 +1784,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			Error:       pe.Message,
 			ErrorDetail: pe.envelopeError(),
 		}
-		_, _ = callHost(methodHostStreamClose, closeReq)
+		_, _ = callHostFn(methodHostStreamClose, closeReq)
 		return
 	}
 
@@ -1363,11 +1802,12 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		if len(toolCalls) > 0 {
 			finalAssistantContent = cleanedContent
 		} else {
-			finalAssistantContent = applyStopSequences(bufferedText, chatReq.Stop)
+			finalAssistantContent = applyStopSequences(cleanedContent, chatReq.Stop)
 		}
 	} else {
-		finalAssistantContent = applyStopSequences(finalAssistantContent, chatReq.Stop)
+		finalAssistantContent = applyStopSequences(stripPromptTagHallucinations(finalAssistantContent), chatReq.Stop)
 	}
+	finalAssistantContent = stripPromptTagHallucinations(finalAssistantContent)
 
 	finalReasoning := streamReasoning
 	if hasTools && strings.TrimSpace(finalReasoning) == "" {
@@ -1396,15 +1836,29 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			Error:       pe.Message,
 			ErrorDetail: pe.envelopeError(),
 		}
-		_, _ = callHost(methodHostStreamClose, closeReq)
+		_, _ = callHostFn(methodHostStreamClose, closeReq)
 		return
+	}
+
+	// Consistent usage estimation: if finalUsage is nil, estimate from prompt/completion
+	if finalUsage == nil {
+		promptToks := estimateTokens(prompt)
+		compToks := estimateTokens(finalAssistantContent + finalReasoning)
+		finalUsage = map[string]int{
+			"prompt_tokens":     promptToks,
+			"completion_tokens": compToks,
+			"total_tokens":      promptToks + compToks,
+		}
+	} else if finalUsage["prompt_tokens"] == 0 && prompt != "" {
+		finalUsage["prompt_tokens"] = estimateTokens(prompt)
+		finalUsage["total_tokens"] = finalUsage["prompt_tokens"] + finalUsage["completion_tokens"]
 	}
 
 	totalTokens := 0
 	if finalUsage != nil {
 		totalTokens = finalUsage["total_tokens"]
 	}
-	recordQuotaSuccess(clientKey, model.ID, model.ID, totalTokens)
+	recordQuotaSuccess(clientKey, model.ID, actualModel, totalTokens)
 
 	conversationID := ""
 	if finalCid != "" || finalRid != "" || finalRcid != "" {
@@ -1424,96 +1878,198 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	}
 
 	if protocol == protocolAnthropic {
-		emitAnthropicStream(streamID, model.ID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		if hasTools || !streamStarted {
+			emitAnthropicStream(streamID, model.ID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		} else {
+			if thinkingStarted && !thinkingStopped {
+				emitAnthropicStreamBlockStop(streamID, thinkingBlockIdx)
+			}
+			if textStarted {
+				emitAnthropicStreamBlockStop(streamID, textBlockIdx)
+			}
+			emitAnthropicStreamEnd(streamID, "end_turn", finalUsage["completion_tokens"])
+		}
 		_, _ = callHost(methodHostStreamClose, streamCloseRequest{StreamID: streamID})
 		return
 	}
 	if protocol == protocolResponses {
-		emitResponsesStream(streamID, model.ID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		if hasTools || !streamStarted {
+			emitResponsesStream(streamID, model.ID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		} else {
+			emitResponsesStreamEnd(streamID, model.ID, finalAssistantContent, finalReasoning, nil, finalUsage)
+		}
 		_, _ = callHost(methodHostStreamClose, streamCloseRequest{StreamID: streamID})
 		return
 	}
 	if protocol == protocolGemini {
-		emitGeminiNativeStream(streamID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		if hasTools || !streamStarted {
+			emitGeminiNativeStream(streamID, finalAssistantContent, finalReasoning, toolCalls, finalUsage)
+		} else {
+			emitGeminiNativeStreamEnd(streamID, finalUsage)
+		}
 		_, _ = callHost(methodHostStreamClose, streamCloseRequest{StreamID: streamID})
 		return
 	}
 
 	if hasTools {
-		// For tool calls: emit initial role delta, then tool_calls chunk with finish_reason: "tool_calls"
-		initialChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", conversationID, nil, "", true, streamCreated)
-		emitReq := streamEmitRequest{
-			StreamID: streamID,
-			Payload:  []byte("data: " + string(initialChunk) + "\n\n"),
+		if !sentInitialRole {
+			initialChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", conversationID, nil, "", true, streamCreated)
+			emitStreamPayload([]byte("data: " + string(initialChunk) + "\n\n"))
+			sentInitialRole = true
 		}
-		_, _ = callHost(methodHostStreamEmit, emitReq)
 
 		if len(toolCalls) > 0 {
-			toolChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", conversationID, toolCalls, "tool_calls", false, streamCreated)
-			emitReq := streamEmitRequest{
-				StreamID: streamID,
-				Payload:  []byte("data: " + string(toolChunk) + "\n\n"),
-			}
-			_, _ = callHost(methodHostStreamEmit, emitReq)
-		} else {
-			// No tool calls found - emit final cleaned content
-			if finalAssistantContent != "" {
-				contentChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, finalAssistantContent, "", conversationID, nil, "", false, streamCreated)
-				emitReq := streamEmitRequest{
-					StreamID: streamID,
-					Payload:  []byte("data: " + string(contentChunk) + "\n\n"),
+			// Ensure each tool call carries an explicit index (0, 1, ...)
+			for i := range toolCalls {
+				if toolCalls[i].Index == nil {
+					toolCalls[i].Index = intPtr(i)
 				}
-				_, _ = callHost(methodHostStreamEmit, emitReq)
+			}
+			toolChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", conversationID, toolCalls, "tool_calls", false, streamCreated)
+			emitStreamPayload([]byte("data: " + string(toolChunk) + "\n\n"))
+		} else {
+			remainingContent := computeUnemittedContent(emittedContent.String(), finalAssistantContent, pendingContent, chatReq.Stop)
+			if remainingContent != "" {
+				contentChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, remainingContent, "", conversationID, nil, "", false, streamCreated)
+				emitStreamPayload([]byte("data: " + string(contentChunk) + "\n\n"))
+			}
+			if !streamedReasoning && strings.TrimSpace(finalReasoning) != "" {
+				reasoningChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", finalReasoning, conversationID, nil, "", false, streamCreated)
+				emitStreamPayload([]byte("data: " + string(reasoningChunk) + "\n\n"))
 			}
 			// Final chunk with finish_reason: "stop"
 			finalChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", conversationID, nil, "stop", false, streamCreated)
-			emitReq = streamEmitRequest{
-				StreamID: streamID,
-				Payload:  []byte("data: " + string(finalChunk) + "\n\n"),
-			}
-			_, _ = callHost(methodHostStreamEmit, emitReq)
+			emitStreamPayload([]byte("data: " + string(finalChunk) + "\n\n"))
 		}
 	} else {
 		// For non-tool-call streams: initial chunk and deltas were already emitted during streaming
-		// Just emit final chunk with finish_reason: "stop"
-		finalChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", conversationID, nil, "stop", false, streamCreated)
-		emitReq := streamEmitRequest{
-			StreamID: streamID,
-			Payload:  []byte("data: " + string(finalChunk) + "\n\n"),
+		// If no delta was ever emitted, send initial role chunk now before final
+		if !sentInitialRole {
+			initialChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", conversationID, nil, "", true, streamCreated)
+			emitStreamPayload([]byte("data: " + string(initialChunk) + "\n\n"))
 		}
-		_, _ = callHost(methodHostStreamEmit, emitReq)
+		// Final chunk with finish_reason: "stop"
+		finalChunk, _ := buildOpenAIStreamChunk(streamIDForChunks, model.ID, "", "", conversationID, nil, "stop", false, streamCreated)
+		emitStreamPayload([]byte("data: " + string(finalChunk) + "\n\n"))
 	}
 
 	// Usage chunk if requested
 	if chatReq.StreamOptions.IncludeUsage {
 		usageChunk := map[string]any{
-			"id":      fmt.Sprintf("chatcmpl-%s", generateShortID()),
+			"id":      streamIDForChunks,
 			"object":  "chat.completion.chunk",
-			"created": time.Now().Unix(),
+			"created": streamCreated,
 			"model":   model.ID,
 			"choices": []any{},
 			"usage":   finalUsage,
 		}
 		if usageBytes, err := json.Marshal(usageChunk); err == nil {
-			emitReq := streamEmitRequest{
-				StreamID: streamID,
-				Payload:  []byte("data: " + string(usageBytes) + "\n\n"),
-			}
-			_, _ = callHost(methodHostStreamEmit, emitReq)
+			emitStreamPayload([]byte("data: " + string(usageBytes) + "\n\n"))
 		}
 	}
 
 	// [DONE] marker
-	doneReq := streamEmitRequest{
-		StreamID: streamID,
-		Payload:  []byte("data: [DONE]\n\n"),
-	}
-	_, _ = callHost(methodHostStreamEmit, doneReq)
+	emitStreamPayload([]byte("data: [DONE]\n\n"))
 
-	closeReq := streamCloseRequest{
+	_, _ = callHostFn(methodHostStreamClose, streamCloseRequest{
 		StreamID: streamID,
+	})
+}
+
+var (
+	callHostFn               = callHost
+	openAIStreamHeartbeatCap = 10 * time.Second
+)
+
+const toolStreamGuardTailBytes = 32
+
+var toolStreamGuardMarkers = []string{
+	"<function_calls",
+	"<function_call",
+	"<tool_call",
+	"```tool_code",
+	"```tool_calls",
+	"```json",
+	`{"tool_calls"`,
+	`{"name":`,
+	"<|im_end|>",
+	"<|im_start|>",
+	"[Result]",
+}
+
+func indexFoldASCII(s, substr string) int {
+	n := len(substr)
+	if n == 0 {
+		return 0
 	}
-	_, _ = callHost(methodHostStreamClose, closeReq)
+	if n > len(s) {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			a := s[i+j]
+			b := substr[j]
+			if a == b {
+				continue
+			}
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+func findToolStreamGuardMarker(s string) int {
+	earliest := -1
+	for _, marker := range toolStreamGuardMarkers {
+		if idx := indexFoldASCII(s, marker); idx >= 0 && (earliest < 0 || idx < earliest) {
+			earliest = idx
+		}
+	}
+	return earliest
+}
+
+func safeUTF8PrefixLen(s string, tailBytes int) int {
+	if len(s) <= tailBytes {
+		return 0
+	}
+	split := len(s) - tailBytes
+	for split > 0 && !utf8.RuneStart(s[split]) {
+		split--
+	}
+	return split
+}
+
+func computeUnemittedContent(emittedStr, finalAssistantContent, pendingContent string, stop json.RawMessage) string {
+	if emittedStr == "" {
+		return finalAssistantContent
+	}
+	if strings.HasPrefix(finalAssistantContent, emittedStr) {
+		return finalAssistantContent[len(emittedStr):]
+	}
+	lcp := longestCommonPrefix(emittedStr, finalAssistantContent)
+	if lcp >= len(finalAssistantContent) {
+		return ""
+	}
+	if lcp == len(emittedStr) {
+		return finalAssistantContent[lcp:]
+	}
+	if pendingContent != "" {
+		return stripPromptTagHallucinations(applyStopSequences(pendingContent, stop))
+	}
+	return ""
 }
 
 func countTokens(req rpcExecutorRequest) int {

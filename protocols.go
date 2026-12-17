@@ -19,7 +19,7 @@ func normalizeProtocol(format, sourceFormat string) string {
 		switch strings.ToLower(strings.TrimSpace(candidate)) {
 		case "anthropic", "claude":
 			return protocolAnthropic
-		case "responses", "openai-responses":
+		case "responses", "openai-responses", "openai-response", "response", "codex":
 			return protocolResponses
 		case "gemini", "google", "gemini-native":
 			return protocolGemini
@@ -28,6 +28,26 @@ func normalizeProtocol(format, sourceFormat string) string {
 		}
 	}
 	return protocolChatCompletions
+}
+
+func detectProtocol(format, sourceFormat string, payload []byte) string {
+	proto := normalizeProtocol(format, sourceFormat)
+	if proto == protocolChatCompletions {
+		formatLower := strings.ToLower(strings.TrimSpace(format))
+		sourceLower := strings.ToLower(strings.TrimSpace(sourceFormat))
+		explicitChat := formatLower == "chat-completions" || formatLower == "openai" || sourceLower == "chat-completions" || sourceLower == "openai"
+		if !explicitChat {
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(payload, &m); err == nil {
+				if _, hasInput := m["input"]; hasInput && len(m["input"]) > 0 && string(m["input"]) != "null" {
+					if _, hasMessages := m["messages"]; !hasMessages {
+						return protocolResponses
+					}
+				}
+			}
+		}
+	}
+	return proto
 }
 
 func decodeExecutorRequest(protocol string, payload []byte, reqModel, defaultModel string) (chatCompletionRequest, error) {
@@ -120,7 +140,7 @@ func decodeAnthropicRequest(raw []byte, defaultModel string) (chatCompletionRequ
 		})
 	}
 
-	for _, m := range req.Messages {
+	for msgIdx, m := range req.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		if role == "" {
 			role = "user"
@@ -177,8 +197,8 @@ func decodeAnthropicRequest(raw []byte, defaultModel string) (chatCompletionRequ
 				}
 			case "tool_use":
 				toolCalls = append(toolCalls, openAIToolCall{
-					Index: len(toolCalls),
-					ID:    nonEmpty(b.ID, "call_"+generateShortID()),
+					Index: intPtr(len(toolCalls)),
+					ID:    nonEmpty(b.ID, fmt.Sprintf("call_req_%d_%d", msgIdx, len(toolCalls))),
 					Type:  "function",
 					Function: openAIFunctionCallDesc{
 						Name:      b.Name,
@@ -322,12 +342,12 @@ func decodeResponsesRequest(raw []byte, defaultModel string) (chatCompletionRequ
 		if err := json.Unmarshal(req.Input, &items); err != nil {
 			return chatCompletionRequest{}, pError(errorCodeRequestScoped, "invalid responses input: "+err.Error(), http.StatusBadRequest)
 		}
-		for _, item := range items {
+		for msgIdx, item := range items {
 			switch item.Type {
 			case "function_call":
 				tc := []openAIToolCall{{
-					Index: 0,
-					ID:    nonEmpty(item.CallID, "call_"+generateShortID()),
+					Index: intPtr(0),
+					ID:    nonEmpty(item.CallID, fmt.Sprintf("call_req_%d_0", msgIdx)),
 					Type:  "function",
 					Function: openAIFunctionCallDesc{
 						Name:      item.Name,
@@ -484,7 +504,7 @@ func decodeGeminiNativeRequest(raw []byte, reqModel string) (chatCompletionReque
 		}
 	}
 
-	for _, c := range req.Contents {
+	for contentIdx, c := range req.Contents {
 		role := strings.ToLower(strings.TrimSpace(c.Role))
 		if role == "model" {
 			role = "assistant"
@@ -509,8 +529,8 @@ func decodeGeminiNativeRequest(raw []byte, reqModel string) (chatCompletionReque
 			}
 			if p.FunctionCall != nil && p.FunctionCall.Name != "" {
 				toolCalls = append(toolCalls, openAIToolCall{
-					Index: len(toolCalls),
-					ID:    "call_" + generateShortID(),
+					Index: intPtr(len(toolCalls)),
+					ID:    fmt.Sprintf("call_gn_%d_%d", contentIdx, len(toolCalls)),
 					Type:  "function",
 					Function: openAIFunctionCallDesc{
 						Name:      p.FunctionCall.Name,
@@ -890,6 +910,161 @@ func emitGeminiNativeStream(streamID, content, reasoning string, toolCalls []ope
 	if err != nil {
 		return
 	}
+	_, _ = callHost(methodHostStreamEmit, streamEmitRequest{
+		StreamID: streamID,
+		Payload:  []byte("data: " + string(raw) + "\n\n"),
+	})
+}
+
+// --- Incremental streaming helpers (for non-tool-call paths) ---
+
+// Anthropic incremental streaming
+func emitAnthropicStreamStart(streamID, modelID string, inTok int) {
+	msgID := "msg_" + generateShortID()
+	emitSSEEvent(streamID, "message_start", map[string]any{
+		"type": "message_start",
+		"message": map[string]any{
+			"id":      msgID,
+			"type":    "message",
+			"role":    "assistant",
+			"model":   modelID,
+			"content": []any{},
+			"usage":   map[string]int{"input_tokens": inTok, "output_tokens": 0},
+		},
+	})
+}
+
+func emitAnthropicStreamBlockStart(streamID string, index int, blockType string) {
+	// blockType: "text" or "thinking"
+	var contentBlock map[string]any
+	if blockType == "thinking" {
+		contentBlock = map[string]any{"type": "thinking", "thinking": ""}
+	} else {
+		contentBlock = map[string]any{"type": "text", "text": ""}
+	}
+	emitSSEEvent(streamID, "content_block_start", map[string]any{
+		"type":          "content_block_start",
+		"index":         index,
+		"content_block": contentBlock,
+	})
+}
+
+func emitAnthropicStreamBlockDelta(streamID string, index int, deltaType, text string) {
+	// deltaType: "text_delta"/"text" or "thinking_delta"/"thinking"
+	var delta map[string]any
+	if deltaType == "thinking_delta" || deltaType == "thinking" {
+		delta = map[string]any{"type": "thinking_delta", "thinking": text}
+	} else {
+		delta = map[string]any{"type": "text_delta", "text": text}
+	}
+	emitSSEEvent(streamID, "content_block_delta", map[string]any{
+		"type":  "content_block_delta",
+		"index": index,
+		"delta": delta,
+	})
+}
+
+func emitAnthropicStreamBlockStop(streamID string, index int) {
+	emitSSEEvent(streamID, "content_block_stop", map[string]any{
+		"type":  "content_block_stop",
+		"index": index,
+	})
+}
+
+func emitAnthropicStreamEnd(streamID, stopReason string, outTok int) {
+	emitSSEEvent(streamID, "message_delta", map[string]any{
+		"type":  "message_delta",
+		"delta": map[string]any{"stop_reason": stopReason},
+		"usage": map[string]int{"output_tokens": outTok},
+	})
+	emitSSEEvent(streamID, "message_stop", map[string]any{"type": "message_stop"})
+}
+
+// Responses incremental streaming
+func emitResponsesStreamStart(streamID, modelID string) {
+	respID := "resp_" + generateShortID()
+	emitSSEEvent(streamID, "response.created", map[string]any{
+		"type": "response.created",
+		"response": map[string]any{
+			"id":     respID,
+			"object": "response",
+			"status": "in_progress",
+			"model":  modelID,
+		},
+	})
+}
+
+func emitResponsesStreamDelta(streamID, delta string) {
+	emitSSEEvent(streamID, "response.output_text.delta", map[string]any{
+		"type":  "response.output_text.delta",
+		"delta": delta,
+	})
+}
+
+func emitResponsesStreamEnd(streamID, modelID, content, reasoning string, toolCalls []openAIToolCall, usage map[string]int) {
+	respID := "resp_" + generateShortID()
+	rawResp, err := buildResponsesResponse(modelID, content, reasoning, toolCalls, usage)
+	if err == nil {
+		var respObj map[string]any
+		if json.Unmarshal(rawResp, &respObj) == nil {
+			respObj["id"] = respID
+			emitSSEEvent(streamID, "response.completed", map[string]any{
+				"type":     "response.completed",
+				"response": respObj,
+			})
+		}
+	}
+}
+
+// Gemini Native incremental streaming
+func emitGeminiNativeStreamDelta(streamID, contentDelta, reasoningDelta string) {
+	var parts []map[string]any
+	if strings.TrimSpace(reasoningDelta) != "" {
+		parts = append(parts, map[string]any{
+			"text":    reasoningDelta,
+			"thought": true,
+		})
+	}
+	if strings.TrimSpace(contentDelta) != "" {
+		parts = append(parts, map[string]any{"text": contentDelta})
+	}
+	if len(parts) == 0 {
+		return
+	}
+	data := map[string]any{
+		"candidates": []map[string]any{
+			{
+				"index": 0,
+				"content": map[string]any{
+					"role":  "model",
+					"parts": parts,
+				},
+			},
+		},
+	}
+	raw, _ := json.Marshal(data)
+	_, _ = callHost(methodHostStreamEmit, streamEmitRequest{
+		StreamID: streamID,
+		Payload:  []byte("data: " + string(raw) + "\n\n"),
+	})
+}
+
+func emitGeminiNativeStreamEnd(streamID string, usage map[string]int) {
+	inTok, outTok, totalTok := usageCounts(usage)
+	data := map[string]any{
+		"candidates": []map[string]any{
+			{
+				"index":        0,
+				"finishReason": "STOP",
+			},
+		},
+		"usageMetadata": map[string]int{
+			"promptTokenCount":     inTok,
+			"candidatesTokenCount": outTok,
+			"totalTokenCount":      totalTok,
+		},
+	}
+	raw, _ := json.Marshal(data)
 	_, _ = callHost(methodHostStreamEmit, streamEmitRequest{
 		StreamID: streamID,
 		Payload:  []byte("data: " + string(raw) + "\n\n"),

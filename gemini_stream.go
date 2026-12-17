@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -151,6 +152,14 @@ func extractBardError(arr []interface{}) string {
 			return res
 		}
 	}
+	// Handle numeric wrb.fr error arrays in arr[5], e.g. ["wrb.fr",null,null,null,null,[13]]
+	if tag, _ := arr[0].(string); tag == "wrb.fr" && len(arr) > 5 {
+		if errArr, ok := arr[5].([]interface{}); ok && len(errArr) > 0 {
+			if code, ok := errArr[0].(float64); ok && code != 0 {
+				return fmt.Sprintf("BardErrorInfo [%d]", int(code))
+			}
+		}
+	}
 	// Also check payload
 	if len(payload) > 2 {
 		if fields, ok := payload[2].(map[string]interface{}); ok {
@@ -161,6 +170,15 @@ func extractBardError(arr []interface{}) string {
 					}
 				}
 			}
+		}
+	}
+	return ""
+}
+
+func extractActualModelFromPayload(payload []interface{}) string {
+	if len(payload) > 42 {
+		if s, ok := payload[42].(string); ok {
+			return strings.TrimSpace(s)
 		}
 	}
 	return ""
@@ -201,14 +219,31 @@ func readGenerateStream(ctx context.Context, body io.ReadCloser, firstResponse, 
 	var data []byte
 	var signals streamSignals
 	offset := 0
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		timeout := firstResponse
 		if signals.sawAnswer {
 			timeout = idle
 		}
-		var timer <-chan time.Time
+		var timerCh <-chan time.Time
 		if timeout > 0 {
-			timer = time.NewTimer(timeout).C
+			if timer == nil {
+				timer = time.NewTimer(timeout)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(timeout)
+			}
+			timerCh = timer.C
 		}
 
 		select {
@@ -236,7 +271,7 @@ func readGenerateStream(ctx context.Context, body io.ReadCloser, firstResponse, 
 				}
 				return data, fmt.Errorf("failed to read generate response: %w", r.err)
 			}
-		case <-timer:
+		case <-timerCh:
 			phase := "before the answer started"
 			if signals.sawAnswer {
 				phase = "after the answer started"
@@ -751,6 +786,25 @@ func isRedundantAutoLinkedURL(label, href string) bool {
 	return normLabel != "http:" && normLabel != "https:" && normLabel == normHref
 }
 
+// longestCommonPrefix returns the length of the longest common prefix of a and b,
+// respecting UTF-8 rune boundaries (i.e., the result is a valid rune index).
+func longestCommonPrefix(a, b string) int {
+	minLen := len(a)
+	if len(b) < minLen {
+		minLen = len(b)
+	}
+	i := 0
+	for i < minLen {
+		r1, size1 := utf8.DecodeRuneInString(a[i:])
+		r2, size2 := utf8.DecodeRuneInString(b[i:])
+		if r1 != r2 || size1 != size2 {
+			break
+		}
+		i += size1
+	}
+	return i
+}
+
 func buildGenerateInner(prompt string, uploadedFiles []uploadedFile, modelNumber int, language, requestID string, temporary bool) []interface{} {
 	inner := make([]interface{}, 102)
 	if len(uploadedFiles) > 0 {
@@ -789,33 +843,57 @@ func buildGenerateInner(prompt string, uploadedFiles []uploadedFile, modelNumber
 func buildGeminiModelHeaders(model geminiModel, requestID, generationID string, thinkingLevel int) (map[string]string, error) {
 	headers := make(map[string]string)
 
-	// Anonymous mode: CapacityField is 0, omit x-goog-ext-525001261-jspb
-	if model.CapacityField == 0 {
-		headers["x-goog-ext-525005358-jspb"] = fmt.Sprintf("[\"%s\",1]", requestID)
-		headers["x-goog-ext-73010989-jspb"] = "[0]"
-		headers["x-goog-ext-73010990-jspb"] = "[0,0,0]"
-		return headers, nil
+	// Always include x-goog-ext-525001261-jspb (both auth and anon paths)
+	// Browser header uses FIXED 29-element array indices:
+	// [0]=1 (version), [4]=modelFingerprint (null on regular), [6]=locale, [8]=capabilities,
+	// [11]=capacity (CapacityField-1), [14]=modeNumber (auth), [15]=thinkingLevel (auth),
+	// [16]=generationID, [17]=["buildLabel"], [27]=timezone, [28]=featureFlags
+	var batchHeader []interface{}
+	isAnon := model.CapacityField == 0
+
+	headerSize := 29
+	if model.CapacityField > headerSize {
+		headerSize = model.CapacityField
+	}
+	batchHeader = make([]interface{}, headerSize)
+	batchHeader[0] = 1
+	batchHeader[4] = nil
+	batchHeader[6] = model.Language
+	if model.Language == "" {
+		batchHeader[6] = "en"
+	}
+	batchHeader[7] = nil
+
+	if isAnon {
+		batchHeader[8] = []int{4, 33, 22, 6, 16, 19, 20, 38, 43}
+		batchHeader[16] = generationID
+		if model.BuildLabel != "" {
+			batchHeader[17] = []string{model.BuildLabel}
+		}
+		if model.Timezone != "" {
+			batchHeader[27] = model.Timezone
+		}
+		batchHeader[28] = []interface{}{1}
+	} else {
+		batchHeader[8] = []int{4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41}
+		batchHeader[14] = model.ModelNumber
+		batchHeader[15] = thinkingLevel
+		batchHeader[16] = generationID
+		if model.BuildLabel != "" {
+			batchHeader[17] = []string{model.BuildLabel}
+		}
+		if model.Timezone != "" {
+			batchHeader[27] = model.Timezone
+		}
+		batchHeader[28] = []interface{}{1, nil, nil, nil, 1}
+		if model.CapacityField-1 >= 0 && model.CapacityField-1 < len(batchHeader) {
+			batchHeader[model.CapacityField-1] = model.Capacity
+		}
 	}
 
-	// Authenticated mode
-	offset := model.CapacityField - 12
-	headerSize := 17 + offset
-	batchHeader := make([]interface{}, headerSize)
-	batchHeader[0] = 1
-	batchHeader[4] = model.ModelID
-	batchHeader[7] = 0
-	batchHeader[8] = []int{4, 5, 6, 8}
-	// Set capacity at CapacityField-1
-	if model.CapacityField-1 < headerSize {
-		batchHeader[model.CapacityField-1] = model.Capacity
-	}
-	batchHeader[14+offset] = model.ModelNumber
-	batchHeader[15+offset] = thinkingLevel
-	batchHeader[16+offset] = generationID
 	headerJSON, _ := json.Marshal(batchHeader)
 	headers["x-goog-ext-525001261-jspb"] = string(headerJSON)
 
-	// Additional headers
 	headers["x-goog-ext-525005358-jspb"] = fmt.Sprintf("[\"%s\",1]", requestID)
 	headers["x-goog-ext-73010989-jspb"] = "[0]"
 	headers["x-goog-ext-73010990-jspb"] = "[0,0,0]"
@@ -823,7 +901,7 @@ func buildGeminiModelHeaders(model geminiModel, requestID, generationID string, 
 	return headers, nil
 }
 
-func executeGeminiStream(ctx context.Context, client *Client, prompt string, model geminiModel, thinkingLevel int, metadata []interface{}, files []uploadedFile, temporary bool, extra map[int]int, onDelta func(contentDelta, reasoningDelta string)) (string, string, []map[string]any, map[string]int, string, string, string, error) {
+func executeGeminiStream(ctx context.Context, client *Client, prompt string, model geminiModel, thinkingLevel int, metadata []interface{}, files []uploadedFile, temporary bool, extra map[int]int, onDelta func(contentDelta, reasoningDelta string)) (string, string, []map[string]any, map[string]int, string, string, string, string, error) {
 	// Snapshot client state under lock to avoid data races
 	client.mu.RLock()
 	at := client.at
@@ -831,7 +909,6 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	buildLabel := client.buildLabel
 	sessionID := client.sessionID
 	generationID := client.generationID
-	cookieHeader := client.cookieHeader
 	firstResponseTimeout := client.firstResponseTimeout
 	streamIdleTimeout := client.streamIdleTimeout
 	authUser := client.authUser
@@ -860,8 +937,15 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 
 	modelHeaders, err := buildGeminiModelHeaders(model, requestID, generationID, thinkingLevel)
 	if err != nil {
-		return "", "", nil, nil, "", "", "", err
+		return "", "", nil, nil, "", "", "", "", err
 	}
+
+	// WAA token handling: The browser attaches WAA token in processSession WebChannel
+	// protobuf field 1.8.5.1.4 (-bin param). The plugin uses StreamGenerate (batchexecute)
+	// which does NOT carry a WAA token slot. Browser's StreamGenerate requests (batchexecute)
+	// have no WAA token in -jspb or as a dedicated header.
+	// If we ever implement processSession, attach WAA token there at field 1.8.5.1.4.
+	// For now, no WAA token is sent with StreamGenerate (matching browser behavior).
 
 	innerJSON, _ := json.Marshal(inner)
 	outer := []interface{}{nil, string(innerJSON)}
@@ -882,24 +966,29 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	if sessionID != "" {
 		queryValues.Set("f.sid", sessionID)
 	}
-	generateURL := geminiAccountURL(EndpointGenerate, authUser) + "?" + queryValues.Encode()
+	baseURL := client.baseGenerateURL
+	if baseURL == "" {
+		baseURL = EndpointGenerate
+	}
+	generateURL := geminiAccountURL(baseURL, authUser) + "?" + queryValues.Encode()
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", generateURL, strings.NewReader(formBody))
 	if err != nil {
-		return "", "", nil, nil, "", "", "", fmt.Errorf("failed to build generate request: %w", err)
+		return "", "", nil, nil, "", "", "", "", fmt.Errorf("failed to build generate request: %w", err)
 	}
+	// Apply DefaultHeaders first (includes modern Sec-Ch-Ua*, Sec-Fetch-*, User-Agent, etc.)
+	for name, value := range DefaultHeaders {
+		httpReq.Header.Set(name, value)
+	}
+	// Override Content-Type for form POST
 	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
-	httpReq.Header.Set("Origin", "https://gemini.google.com")
-	httpReq.Header.Set("Referer", "https://gemini.google.com/")
-	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-	httpReq.Header.Set("X-Same-Domain", "1")
-
+	// Apply model-specific headers
 	for name, value := range modelHeaders {
 		httpReq.Header.Set(name, value)
 	}
-	if cookieHeader != "" {
-		httpReq.Header.Set("Cookie", cookieHeader)
-	}
+	// NOTE: Do NOT set Cookie header manually - rely on the Jar which contains ALL cookies
+	// (including __Secure-3PSID, SAPISID, APISID, NID, __Secure-OSID, etc.) from initial page loads.
+	// The manual CookieHeader() only returns __Secure-1PSID and __Secure-1PSIDTS.
 
 	timeout := client.httpClient.Timeout
 	if timeout == 0 {
@@ -908,16 +997,17 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	plainClient := &http.Client{
 		Transport: client.httpClient.Transport,
 		Timeout:   timeout,
+		Jar:       client.httpClient.Jar,
 	}
 	httpResp, err := plainClient.Do(httpReq)
 	if err != nil {
-		return "", "", nil, nil, "", "", "", err
+		return "", "", nil, nil, "", "", "", "", err
 	}
 	defer httpResp.Body.Close()
 
 	if httpResp.StatusCode != http.StatusOK {
 		bodySnippet, _ := io.ReadAll(io.LimitReader(httpResp.Body, 512))
-		return "", "", nil, nil, "", "", "", fmt.Errorf("generate failed with status: %d: %s", httpResp.StatusCode, string(bodySnippet))
+		return "", "", nil, nil, "", "", "", "", fmt.Errorf("generate failed with status: %d: %s", httpResp.StatusCode, string(bodySnippet))
 	}
 
 	var fullText strings.Builder
@@ -931,12 +1021,142 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	seenImageURLs := make(map[string]bool)
 	var usage map[string]int
 	var cid, rid, rcid string
+	var actualModel string
 
 	// Stream signals for tracking state across chunks
 	var signals streamSignals
 
 	// Line buffer for incremental parsing
 	var lineBuf bytes.Buffer
+
+	// processStreamLine parses a single raw line from the stream and updates all accumulated state.
+	// It handles )]}' trimming, JSON unmarshaling, tag == "e", extractBardError, payloadStr,
+	// extractReasoningLabel, payload[31] failure flag, extractTextFromPayload,
+	// extractGeneratedImages, extractGeneratedImageURLs, extractConversationMetadata,
+	// extractUsageMetadata, and extractActualModelFromPayload.
+	processStreamLine := func(rawLine string) {
+		line := strings.TrimPrefix(strings.TrimSpace(rawLine), ")]}'")
+		if line == "" || !strings.HasPrefix(line, "[") {
+			return
+		}
+		var root []interface{}
+		if err := json.Unmarshal([]byte(line), &root); err != nil {
+			return
+		}
+		for _, item := range root {
+			arr, ok := item.([]interface{})
+			if !ok || len(arr) == 0 {
+				continue
+			}
+			if tag, _ := arr[0].(string); tag == "e" {
+				signals.finished = true
+				continue
+			}
+			if errStr := extractBardError(arr); errStr != "" {
+				signals.bardErr = errStr
+				continue
+			}
+			if len(arr) < 3 {
+				continue
+			}
+			payloadStr, ok := arr[2].(string)
+			if !ok {
+				continue
+			}
+			var payload []interface{}
+			if err := json.Unmarshal([]byte(payloadStr), &payload); err != nil {
+				continue
+			}
+
+			if reasoningLabel := extractReasoningLabel(payload); reasoningLabel != "" {
+				reasoningLabels = append(reasoningLabels, reasoningLabel)
+				delta := reasoningLabel
+				if len(reasoningLabels) > 1 {
+					// Compute delta from previous
+					prev := strings.Join(reasoningLabels[:len(reasoningLabels)-1], "\n")
+					if strings.HasPrefix(reasoningLabel, prev) {
+						delta = reasoningLabel[len(prev):]
+					}
+				}
+				if delta != "" {
+					onDelta("", delta)
+				}
+			}
+
+			if len(payload) > 31 && payload[31] != nil {
+				flaggedFailureReply = extractFailureReplyFlag(payload)
+			} else {
+				// Reset flaggedFailureReply if current frame doesn't have the failure flag
+				flaggedFailureReply = false
+			}
+
+			if text, _ := extractTextFromPayload(payload); text != "" {
+				cleaned := cleanResponseText(text)
+				isErr := isErrorReply(cleaned, errorReplies)
+				if isErr {
+					hadErrorReply = true
+				}
+
+				// Compute delta from lastRawText (always accumulate for final response)
+				var delta string
+				if lastRawText == "" {
+					// First text frame - emit full text
+					delta = cleaned
+				} else if strings.HasPrefix(cleaned, lastRawText) {
+					// Normal case: text is growing
+					delta = cleaned[len(lastRawText):]
+				} else {
+					// Replacement case: text changed (e.g., error replaced with actual response)
+					// Use longest common prefix for partial overlaps, or full new text if completely different
+					lcp := longestCommonPrefix(lastRawText, cleaned)
+					if lcp > 0 && lcp < len(cleaned) {
+						delta = cleaned[lcp:]
+					} else if lcp == 0 {
+						// Completely different text - treat as full replacement
+						delta = cleaned
+					}
+				}
+
+				// Update lastRawText whenever we have new text
+				if delta != "" || cleaned != lastRawText {
+					lastRawText = cleaned
+				}
+
+				// Emit delta only if not error reply and not flagged failure reply
+				if !isErr && !flaggedFailureReply && delta != "" {
+					onDelta(delta, "")
+				}
+			}
+
+			if imgs := extractGeneratedImages(payload); len(imgs) > 0 {
+				images = imgs
+			}
+			for _, u := range extractGeneratedImageURLs(payload) {
+				if !seenImageURLs[u] {
+					seenImageURLs[u] = true
+					generatedImageURLs = append(generatedImageURLs, u)
+				}
+			}
+			if c, r, rc := extractConversationMetadata(payload); c != "" || r != "" || rc != "" {
+				if c != "" {
+					cid = c
+				}
+				if r != "" {
+					rid = r
+				}
+				if rc != "" {
+					rcid = rc
+				}
+			}
+			if u := extractUsageMetadata(payload); u != nil {
+				usage = u
+			}
+			// Extract actual model from payload
+			if m := extractActualModelFromPayload(payload); m != "" {
+				actualModel = m
+			}
+		}
+	}
 
 	_, err = readGenerateStream(ctx, httpResp.Body, firstResponseTimeout, streamIdleTimeout, func(elapsed time.Duration, chunk []byte) {
 		lineBuf.Write(chunk)
@@ -947,164 +1167,25 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 				lineBuf.WriteString(line)
 				break
 			}
-			line = strings.TrimPrefix(strings.TrimSpace(line), ")]}'")
-			if line == "" || !strings.HasPrefix(line, "[") {
-				continue
-			}
-			var root []interface{}
-			if err := json.Unmarshal([]byte(line), &root); err != nil {
-				continue
-			}
-			for _, item := range root {
-				arr, ok := item.([]interface{})
-				if !ok || len(arr) == 0 {
-					continue
-				}
-				if tag, _ := arr[0].(string); tag == "e" {
-					signals.finished = true
-					continue
-				}
-				if errStr := extractBardError(arr); errStr != "" {
-					// Fail fast on BardErrorInfo
-					// We can't return error from here, but we can set a flag
-					// The error will be checked after the stream ends
-					signals.bardErr = errStr
-					continue
-				}
-				if len(arr) < 3 {
-					continue
-				}
-				payloadStr, ok := arr[2].(string)
-				if !ok {
-					continue
-				}
-				var payload []interface{}
-				if err := json.Unmarshal([]byte(payloadStr), &payload); err != nil {
-					continue
-				}
-
-				if reasoningLabel := extractReasoningLabel(payload); reasoningLabel != "" {
-					reasoningLabels = append(reasoningLabels, reasoningLabel)
-					delta := reasoningLabel
-					if len(reasoningLabels) > 1 {
-						// Compute delta from previous
-						prev := strings.Join(reasoningLabels[:len(reasoningLabels)-1], "\n")
-						if strings.HasPrefix(reasoningLabel, prev) {
-							delta = reasoningLabel[len(prev):]
-						}
-					}
-					if delta != "" {
-						onDelta("", delta)
-					}
-				}
-
-				if len(payload) > 31 && payload[31] != nil {
-					flaggedFailureReply = extractFailureReplyFlag(payload)
-				}
-
-				if text, _ := extractTextFromPayload(payload); text != "" {
-					cleaned := cleanResponseText(text)
-					if isErrorReply(cleaned, errorReplies) {
-						hadErrorReply = true
-					} else if flaggedFailureReply {
-						// Suppress deltas while Gemini marks this frame as FailureReply (payload[31])
-					} else if strings.HasPrefix(cleaned, lastRawText) {
-						delta := cleaned[len(lastRawText):]
-						lastRawText = cleaned
-						if delta != "" {
-							onDelta(delta, "")
-						}
-					} else if len(cleaned) > len(lastRawText) {
-						lastRawText = cleaned
-					}
-				}
-
-				if imgs := extractGeneratedImages(payload); len(imgs) > 0 {
-					images = imgs
-				}
-				for _, u := range extractGeneratedImageURLs(payload) {
-					if !seenImageURLs[u] {
-						seenImageURLs[u] = true
-						generatedImageURLs = append(generatedImageURLs, u)
-					}
-				}
-				if c, r, rc := extractConversationMetadata(payload); c != "" || r != "" || rc != "" {
-					if c != "" {
-						cid = c
-					}
-					if r != "" {
-						rid = r
-					}
-					if rc != "" {
-						rcid = rc
-					}
-				}
-				if u := extractUsageMetadata(payload); u != nil {
-					usage = u
-				}
+			processStreamLine(line)
+			if signals.bardErr != "" {
+				return
 			}
 		}
 	})
 
 	// Process any remaining incomplete line at EOF
 	if lineBuf.Len() > 0 {
-		line := strings.TrimPrefix(strings.TrimSpace(lineBuf.String()), ")]}'")
-		if line != "" && strings.HasPrefix(line, "[") {
-			var root []interface{}
-			if err := json.Unmarshal([]byte(line), &root); err == nil {
-				for _, item := range root {
-					arr, ok := item.([]interface{})
-					if !ok || len(arr) == 0 {
-						continue
-					}
-					if tag, _ := arr[0].(string); tag == "e" {
-						// End frame
-					}
-					if len(arr) >= 3 {
-						payloadStr, ok := arr[2].(string)
-						if ok {
-							var payload []interface{}
-							if err := json.Unmarshal([]byte(payloadStr), &payload); err == nil {
-								if len(payload) > 31 && payload[31] != nil {
-									flaggedFailureReply = extractFailureReplyFlag(payload)
-								}
-								if text, _ := extractTextFromPayload(payload); text != "" {
-									cleaned := cleanResponseText(text)
-									if isErrorReply(cleaned, errorReplies) {
-										hadErrorReply = true
-									} else if flaggedFailureReply {
-										// Suppress deltas while Gemini marks this frame as FailureReply (payload[31])
-									} else if strings.HasPrefix(cleaned, lastRawText) {
-										delta := cleaned[len(lastRawText):]
-										lastRawText = cleaned
-										if delta != "" {
-											onDelta(delta, "")
-										}
-									} else if len(cleaned) > len(lastRawText) {
-										lastRawText = cleaned
-									}
-								}
-								if c, r, rc := extractConversationMetadata(payload); c != "" || r != "" || rc != "" {
-									if c != "" {
-										cid = c
-									}
-									if r != "" {
-										rid = r
-									}
-									if rc != "" {
-										rcid = rc
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
+		processStreamLine(lineBuf.String())
+	}
+
+	// If Bard error was detected but no other error occurred, return it
+	if err == nil && signals.bardErr != "" {
+		return "", "", nil, nil, "", "", "", "", &bardError{msg: signals.bardErr}
 	}
 
 	if err != nil {
-		return "", "", nil, nil, "", "", "", err
+		return "", "", nil, nil, "", "", "", "", err
 	}
 
 	// Build final text and reasoning from accumulated data
@@ -1122,14 +1203,14 @@ func executeGeminiStream(ctx context.Context, client *Client, prompt string, mod
 	finalReasoning := strings.TrimSpace(fullReasoning.String())
 
 	if flaggedFailureReply || isErrorReply(finalText, errorReplies) || (finalText == "" && hadErrorReply) {
-		return "", "", nil, nil, "", "", "", errGeminiErrorReply
+		return "", "", nil, nil, "", "", "", "", errGeminiErrorReply
 	}
 
-	return finalText, finalReasoning, images, usage, cid, rid, rcid, nil
+	return finalText, finalReasoning, images, usage, cid, rid, rcid, actualModel, nil
 }
 
-func executeGeminiNonStream(ctx context.Context, client *Client, prompt string, model geminiModel, thinkingLevel int, metadata []interface{}, files []uploadedFile, temporary bool, extra map[int]int) (string, string, []map[string]any, map[string]int, string, string, string, error) {
-	// executeGeminiStream returns 8 values, capture and return all directly
+func executeGeminiNonStream(ctx context.Context, client *Client, prompt string, model geminiModel, thinkingLevel int, metadata []interface{}, files []uploadedFile, temporary bool, extra map[int]int) (string, string, []map[string]any, map[string]int, string, string, string, string, error) {
+	// executeGeminiStream returns 9 values, capture and return all directly
 	return executeGeminiStream(ctx, client, prompt, model, thinkingLevel, metadata, files, temporary, extra, func(contentDelta, reasoningDelta string) {
 		// Accumulate in non-streaming mode - but we don't have the builders here
 		// The streaming function already builds fullText/fullReasoning internally

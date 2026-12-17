@@ -205,9 +205,7 @@ func TestExtractGeneratedImageURLs(t *testing.T) {
 				[]any{
 					[]any{
 						nil, nil, nil, nil, nil, nil, nil,
-						[]any{
-							[]any{nil, nil, nil, "https://lh3.googleusercontent.com/rd-gg/image_from_c12"},
-						},
+						[]any{nil, nil, nil, "https://lh3.googleusercontent.com/rd-gg/image_from_c12"},
 					},
 				},
 			},
@@ -221,5 +219,82 @@ func TestExtractGeneratedImageURLs(t *testing.T) {
 	if !strings.Contains(appended, "![Generated Image](https://lh3.googleusercontent.com/gg/image_from_c4)") ||
 		!strings.Contains(appended, "![Generated Image](https://lh3.googleusercontent.com/rd-gg/image_from_c12)") {
 		t.Errorf("unexpected appended markdown: %q", appended)
+	}
+}
+
+func TestNormalizeProtocol(t *testing.T) {
+	tests := []struct {
+		format       string
+		sourceFormat string
+		expected     string
+	}{
+		{"chat-completions", "", protocolChatCompletions},
+		{"openai", "", protocolChatCompletions},
+		{"responses", "", protocolResponses},
+		{"openai-responses", "", protocolResponses},
+		{"openai-response", "", protocolResponses},
+		{"response", "", protocolResponses},
+		{"codex", "", protocolResponses},
+		{"anthropic", "", protocolAnthropic},
+		{"claude", "", protocolAnthropic},
+		{"gemini", "", protocolGemini},
+		{"google", "", protocolGemini},
+		{"gemini-native", "", protocolGemini},
+		{"", "responses", protocolResponses},
+		{"", "openai-response", protocolResponses},
+		{"unknown", "", protocolChatCompletions}, // default
+	}
+
+	for _, tt := range tests {
+		result := normalizeProtocol(tt.format, tt.sourceFormat)
+		if result != tt.expected {
+			t.Errorf("normalizeProtocol(%q, %q) = %q, want %q", tt.format, tt.sourceFormat, result, tt.expected)
+		}
+	}
+}
+
+func TestDetectProtocol(t *testing.T) {
+	// Responses API payload (has "input", no "messages")
+	responsesPayload := []byte(`{"model": "gpt-4", "input": [{"type": "message", "role": "user", "content": "Hello"}]}`)
+
+	// Chat Completions payload (has "messages")
+	chatPayload := []byte(`{"model": "gpt-4", "messages": [{"role": "user", "content": "Hello"}]}`)
+
+	// Both input and messages - should prefer chat-completions
+	bothPayload := []byte(`{"model": "gpt-4", "input": "test", "messages": [{"role": "user", "content": "Hello"}]}`)
+
+	tests := []struct {
+		name         string
+		format       string
+		sourceFormat string
+		payload      []byte
+		expected     string
+	}{
+		// Explicit format should be respected
+		{"explicit chat-completions", "chat-completions", "", responsesPayload, protocolChatCompletions},
+		{"explicit openai", "openai", "", responsesPayload, protocolChatCompletions},
+		{"explicit responses", "responses", "", chatPayload, protocolResponses},
+		{"explicit openai-responses", "openai-responses", "", chatPayload, protocolResponses},
+		{"explicit openai-response", "openai-response", "", chatPayload, protocolResponses},
+		{"explicit response", "response", "", chatPayload, protocolResponses},
+		{"explicit codex", "codex", "", chatPayload, protocolResponses},
+
+		// Auto-detection from payload when format is ambiguous
+		{"auto-detect responses from input", "", "", responsesPayload, protocolResponses},
+		{"auto-detect chat from messages", "", "", chatPayload, protocolChatCompletions},
+		{"auto-detect prefers chat when both present", "", "", bothPayload, protocolChatCompletions},
+
+		// Source format
+		{"source format responses", "", "responses", chatPayload, protocolResponses},
+		{"source format openai-response", "", "openai-response", chatPayload, protocolResponses},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := detectProtocol(tt.format, tt.sourceFormat, tt.payload)
+			if result != tt.expected {
+				t.Errorf("detectProtocol(%q, %q, payload) = %q, want %q", tt.format, tt.sourceFormat, result, tt.expected)
+			}
+		})
 	}
 }

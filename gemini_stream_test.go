@@ -54,6 +54,15 @@ func TestInspectFrameLine(t *testing.T) {
 			},
 		},
 		{
+			name: "numeric wrb.fr error in arr[5]",
+			line: `[["wrb.fr",null,null,null,null,[13]]]`,
+			check: func(t *testing.T, s *streamSignals) {
+				if s.bardErr != "BardErrorInfo [13]" {
+					t.Errorf("bardErr = %q, want %q", s.bardErr, "BardErrorInfo [13]")
+				}
+			},
+		},
+		{
 			name: "answer content",
 			line: `["wrb.fr", "otAQ7b", "[null,null,null,null,[[\"rc_1\",[\"Hello\"]]]]"]`,
 			check: func(t *testing.T, s *streamSignals) {
@@ -119,6 +128,104 @@ func TestExtractBardError(t *testing.T) {
 				"BardErrorInfo [456]",
 			},
 			wantErr: "BardErrorInfo [456]",
+		},
+		{
+			name: "numeric wrb.fr error in arr[5]",
+			payload: []interface{}{
+				"wrb.fr",
+				nil,
+				nil,
+				nil,
+				nil,
+				[]interface{}{float64(13)},
+			},
+			wantErr: "BardErrorInfo [13]",
+		},
+		{
+			name: "numeric wrb.fr zero in arr[5] should not trigger error",
+			payload: []interface{}{
+				"wrb.fr",
+				nil,
+				nil,
+				nil,
+				nil,
+				[]interface{}{float64(0)},
+			},
+			wantErr: "",
+		},
+		{
+			name: "non-numeric wrb.fr arr[5] string slice",
+			payload: []interface{}{
+				"wrb.fr",
+				nil,
+				nil,
+				nil,
+				nil,
+				[]interface{}{"generic"},
+			},
+			wantErr: "",
+		},
+		{
+			name: "non-numeric wrb.fr arr[5] nil element",
+			payload: []interface{}{
+				"wrb.fr",
+				nil,
+				nil,
+				nil,
+				nil,
+				[]interface{}{nil},
+			},
+			wantErr: "",
+		},
+		{
+			name: "non-numeric wrb.fr arr[5] empty slice",
+			payload: []interface{}{
+				"wrb.fr",
+				nil,
+				nil,
+				nil,
+				nil,
+				[]interface{}{},
+			},
+			wantErr: "",
+		},
+		{
+			name: "non-numeric wrb.fr arr[5] string",
+			payload: []interface{}{
+				"wrb.fr",
+				nil,
+				nil,
+				nil,
+				nil,
+				"generic",
+			},
+			wantErr: "",
+		},
+		{
+			name: "non-wrb.fr tag with numeric arr[5] should not trigger error",
+			payload: []interface{}{
+				"er",
+				nil,
+				nil,
+				nil,
+				nil,
+				[]interface{}{float64(13)},
+			},
+			wantErr: "",
+		},
+		{
+			name:    "short array under 3 elements",
+			payload: []interface{}{"wrb.fr", nil},
+			wantErr: "",
+		},
+		{
+			name: "direct map error info in arr[2]",
+			payload: []interface{}{
+				"wrb.fr",
+				nil,
+				map[string]interface{}{"7": []interface{}{float64(42)}},
+			},
+			wantErr: "BardErrorInfo [42]",
 		},
 	}
 
@@ -484,6 +591,273 @@ func TestBuildGeminiModelHeaders(t *testing.T) {
 	}
 }
 
+func TestBuildGeminiModelHeadersLoggedInNeon(t *testing.T) {
+	// Test logged-in Neon model (ModelNumber=3, CapacityField=12)
+	// Browser header uses FIXED indices (no offset):
+	// [0]=1, [4]=null (model fingerprint only on model-switch aPya6c), [6]=locale, [8]=capabilities,
+	// [15]=modeNumber (Neon=3), [16]=thinkingLevel, [17]=generationID, [18]=buildLabel,
+	// [23]=timezone, [24]=featureFlags, [11]=capacity (CapacityField-1)
+	// Auth capabilities: [4,33,22,5,6,8,16,19,20,38,41]
+	// Auth feature flags: [1,null,null,null,1]
+	// NO WAA token in -jspb and NO x-goog-ext-waa-token header
+	model := geminiModel{
+		ModelNumber:   3, // Neon mode number per otAQ7b field[17]
+		Capacity:      2,
+		CapacityField: 12,
+		ModelID:       "e6fa609c3fa255c0",
+		Language:      "en",
+		BuildLabel:    "boq_gemini-web-uiserver_20261214.04_p0",
+		Timezone:      "Europe/Istanbul",
+	}
+	headers, err := buildGeminiModelHeaders(model, "req-123", "gen-456", 0)
+	if err != nil {
+		t.Fatalf("buildGeminiModelHeaders error: %v", err)
+	}
+	if headers == nil {
+		t.Fatal("headers should not be nil")
+	}
+	headerVal := headers["x-goog-ext-525001261-jspb"]
+	if headerVal == "" {
+		t.Fatal("model header should be set")
+	}
+
+	// Parse the header to verify indices
+	var hdr []interface{}
+	if err := json.Unmarshal([]byte(headerVal), &hdr); err != nil {
+		t.Fatalf("failed to unmarshal header: %v", err)
+	}
+
+	// Verify key browser fields (FIXED indices, no offset)
+	// Index 0 = version (1)
+	if v, ok := hdr[0].(float64); !ok || int(v) != 1 {
+		t.Errorf("hdr[0] = %v (type %T), want 1 (float64)", hdr[0], hdr[0])
+	}
+	// Index 4 = model fingerprint (null on regular requests, only set on model-switch aPya6c)
+	if hdr[4] != nil {
+		t.Errorf("hdr[4] = %v (type %T), want null (model fingerprint only on model-switch)", hdr[4], hdr[4])
+	}
+	// Index 6 = locale
+	if hdr[6] != "en" {
+		t.Errorf("hdr[6] = %v (type %T), want 'en'", hdr[6], hdr[6])
+	}
+	// Index 8 = capabilities array (auth path: [4,33,22,5,6,8,16,19,20,38,41])
+	caps, ok := hdr[8].([]interface{})
+	if !ok || len(caps) != 11 {
+		t.Errorf("hdr[8] = %v (type %T), should be auth capabilities array of length 11", hdr[8], hdr[8])
+	} else {
+		expectedCaps := []int{4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41}
+		for i, exp := range expectedCaps {
+			if v, ok := caps[i].(float64); !ok || int(v) != exp {
+				t.Errorf("hdr[8][%d] = %v, want %d", i, caps[i], exp)
+			}
+		}
+	}
+	// Index 11 = capacity (at CapacityField-1 = 11)
+	if v, ok := hdr[11].(float64); !ok || int(v) != 2 {
+		t.Errorf("hdr[11] = %v (type %T), want 2 (capacity)", hdr[11], hdr[11])
+	}
+	// Index 14 = mode number (Neon=3, FIXED index)
+	if v, ok := hdr[14].(float64); !ok || int(v) != 3 {
+		t.Errorf("hdr[14] = %v (type %T), want 3 (Neon mode number)", hdr[14], hdr[14])
+	}
+	// Index 15 = thinking level
+	if v, ok := hdr[15].(float64); !ok || int(v) != 0 {
+		t.Errorf("hdr[15] = %v (type %T), want 0 (thinking level)", hdr[15], hdr[15])
+	}
+	// Index 16 = generation ID
+	if hdr[16] != "gen-456" {
+		t.Errorf("hdr[16] = %v (type %T), want 'gen-456'", hdr[16], hdr[16])
+	}
+	// Index 17 = build label
+	buildLabelArr, ok := hdr[17].([]interface{})
+	if !ok || len(buildLabelArr) == 0 || buildLabelArr[0] != "boq_gemini-web-uiserver_20261214.04_p0" {
+		t.Errorf("hdr[17] = %v (type %T), want build label", hdr[17], hdr[17])
+	}
+	// Index 27 = timezone
+	if hdr[27] != "Europe/Istanbul" {
+		t.Errorf("hdr[27] = %v (type %T), want 'Europe/Istanbul'", hdr[27], hdr[27])
+	}
+	// Index 28 = feature flags (auth: [1,null,null,null,1])
+	flags, ok := hdr[28].([]interface{})
+	if !ok || len(flags) != 5 {
+		t.Errorf("hdr[28] = %v (type %T), want feature flags array of length 5", hdr[28], hdr[28])
+	} else {
+		v0, ok0 := flags[0].(float64)
+		v4, ok4 := flags[4].(float64)
+		if !ok0 || int(v0) != 1 || !ok4 || int(v4) != 1 {
+			t.Errorf("hdr[28] = %v, want feature flags [1,null,null,null,1]", hdr[28])
+		}
+		// Verify middle elements are null
+		for i := 1; i <= 3; i++ {
+			if flags[i] != nil {
+				t.Errorf("hdr[28][%d] = %v, want null", i, flags[i])
+			}
+		}
+	}
+	// NO WAA token at index 29 (browser puts WAA only in processSession -bin)
+	if len(hdr) > 29 && hdr[29] != nil {
+		t.Errorf("hdr[29] = %v, want null (no WAA token in -jspb)", hdr[29])
+	}
+	// NO x-goog-ext-waa-token header
+	if _, ok := headers["x-goog-ext-waa-token"]; ok {
+		t.Error("x-goog-ext-waa-token header should not be present (browser doesn't send it)")
+	}
+}
+
+func TestBuildGeminiModelHeadersLoggedInCarbon(t *testing.T) {
+	// Test logged-in Carbon model (ModelNumber=3, CapacityField=12)
+	// Same fixed indices as Neon, with different ModelID and thinking level
+	model := geminiModel{
+		ModelNumber:   3, // Carbon mode number per otAQ7b field[17]
+		Capacity:      3,
+		CapacityField: 12,
+		ModelID:       "fbb127bb056c9593",
+		Language:      "en",
+		BuildLabel:    "boq_gemini-web-uiserver_20261214.04_p0",
+		Timezone:      "Europe/Istanbul",
+	}
+	headers, err := buildGeminiModelHeaders(model, "req-123", "gen-456", 4)
+	if err != nil {
+		t.Fatalf("buildGeminiModelHeaders error: %v", err)
+	}
+	if headers == nil {
+		t.Fatal("headers should not be nil")
+	}
+	headerVal := headers["x-goog-ext-525001261-jspb"]
+	if headerVal == "" {
+		t.Fatal("model header should be set")
+	}
+
+	var hdr []interface{}
+	if err := json.Unmarshal([]byte(headerVal), &hdr); err != nil {
+		t.Fatalf("failed to unmarshal header: %v", err)
+	}
+
+	// Index 4 = model fingerprint (null on regular requests)
+	if hdr[4] != nil {
+		t.Errorf("hdr[4] = %v (type %T), want null (model fingerprint only on model-switch)", hdr[4], hdr[4])
+	}
+	// Index 14 = mode number (Carbon=3, FIXED index)
+	if v, ok := hdr[14].(float64); !ok || int(v) != 3 {
+		t.Errorf("hdr[14] = %v (type %T), want 3 (Carbon mode number)", hdr[14], hdr[14])
+	}
+	// Index 15 = thinking level (Carbon has thinking=4)
+	if v, ok := hdr[15].(float64); !ok || int(v) != 4 {
+		t.Errorf("hdr[15] = %v (type %T), want 4 (Carbon thinking level)", hdr[15], hdr[15])
+	}
+	// Auth capabilities and feature flags same as Neon
+	caps, ok := hdr[8].([]interface{})
+	if !ok || len(caps) != 11 {
+		t.Errorf("hdr[8] should be auth capabilities array of length 11")
+	}
+	flags, ok := hdr[28].([]interface{})
+	if !ok || len(flags) != 5 {
+		t.Errorf("hdr[28] should be auth feature flags array of length 5")
+	}
+	// NO WAA token at index 29
+	if len(hdr) > 29 && hdr[29] != nil {
+		t.Errorf("hdr[29] = %v, want null (no WAA token in -jspb)", hdr[29])
+	}
+	// NO x-goog-ext-waa-token header
+	if _, ok := headers["x-goog-ext-waa-token"]; ok {
+		t.Error("x-goog-ext-waa-token header should not be present")
+	}
+}
+
+func TestBuildGeminiModelHeadersAnonymous(t *testing.T) {
+	// Test anonymous/reload model (CapacityField=0)
+	// Browser anon header (from waa-reload-capture.json):
+	// [1,null,null,null,null,null,"tr",null,[4,33,22,6,16,19,20,38,43],null,null,null,null,null,null,null,"genID",["buildLabel"],null,null,null,null,null,null,null,null,null,"Europe/Istanbul",[1]]
+	// Indices: 0, 6, 8, 17, 18, 23, 24 (NO 4, 15, 16)
+	// Anon capabilities: [4,33,22,6,16,19,20,38,43]
+	// Anon feature flags: [1] (not [1,null,null,null,1])
+	model := geminiModel{
+		ModelNumber:   1,
+		Capacity:      1,
+		CapacityField: 0, // Anonymous marker
+		Language:      "tr",
+		BuildLabel:    "boq_gemini-web-uiserver_20261214.04_p0",
+		Timezone:      "Europe/Istanbul",
+	}
+	headers, err := buildGeminiModelHeaders(model, "req-123", "gen-456", 4)
+	if err != nil {
+		t.Fatalf("buildGeminiModelHeaders error: %v", err)
+	}
+	if headers == nil {
+		t.Fatal("headers should not be nil")
+	}
+	headerVal := headers["x-goog-ext-525001261-jspb"]
+	if headerVal == "" {
+		t.Fatal("model header should be set for anon too (browser sends it)")
+	}
+
+	var hdr []interface{}
+	if err := json.Unmarshal([]byte(headerVal), &hdr); err != nil {
+		t.Fatalf("failed to unmarshal header: %v", err)
+	}
+
+	// Index 0 = version (1)
+	if v, ok := hdr[0].(float64); !ok || int(v) != 1 {
+		t.Errorf("hdr[0] = %v, want 1", hdr[0])
+	}
+	// Index 4 = model fingerprint (null for anon)
+	if hdr[4] != nil {
+		t.Errorf("hdr[4] = %v, want null (anon has no model fingerprint)", hdr[4])
+	}
+	// Index 6 = locale
+	if hdr[6] != "tr" {
+		t.Errorf("hdr[6] = %v, want 'tr'", hdr[6])
+	}
+	// Index 8 = capabilities (anon: [4,33,22,6,16,19,20,38,43])
+	caps, ok := hdr[8].([]interface{})
+	if !ok || len(caps) != 9 {
+		t.Errorf("hdr[8] = %v, want anon capabilities array of length 9", hdr[8])
+	} else {
+		expectedCaps := []int{4, 33, 22, 6, 16, 19, 20, 38, 43}
+		for i, exp := range expectedCaps {
+			if v, ok := caps[i].(float64); !ok || int(v) != exp {
+				t.Errorf("hdr[8][%d] = %v, want %d", i, caps[i], exp)
+			}
+		}
+	}
+	// Index 15 = null (no mode number for anon)
+	if hdr[14] != nil {
+		t.Errorf("hdr[14] = %v, want null (anon has no mode number)", hdr[14])
+	}
+	// Index 16 = null (no thinking level for anon)
+	if hdr[15] != nil {
+		t.Errorf("hdr[15] = %v, want null (anon has no thinking level)", hdr[15])
+	}
+	// Index 17 = generation ID
+	if hdr[16] != "gen-456" {
+		t.Errorf("hdr[16] = %v, want 'gen-456'", hdr[16])
+	}
+	// Index 18 = build label
+	if model.BuildLabel != "" {
+		buildLabelArr, ok := hdr[17].([]interface{})
+		if !ok || len(buildLabelArr) == 0 || buildLabelArr[0] != model.BuildLabel {
+			t.Errorf("hdr[17] = %v, want build label", hdr[17])
+		}
+	}
+	// Index 23 = timezone
+	if hdr[27] != "Europe/Istanbul" {
+		t.Errorf("hdr[27] = %v, want 'Europe/Istanbul'", hdr[27])
+	}
+	// Index 24 = feature flags (anon: [1])
+	flags, ok := hdr[28].([]interface{})
+	if !ok || len(flags) != 1 {
+		t.Errorf("hdr[28] = %v, want anon feature flags [1] (length 1)", hdr[28])
+	} else {
+		if v, ok := flags[0].(float64); !ok || int(v) != 1 {
+			t.Errorf("hdr[28][0] = %v, want 1", flags[0])
+		}
+	}
+	// NO x-goog-ext-waa-token header
+	if _, ok := headers["x-goog-ext-waa-token"]; ok {
+		t.Error("x-goog-ext-waa-token header should not be present")
+	}
+}
+
 func TestCleanResponseTextElicitations(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -571,7 +945,7 @@ func TestExecuteGeminiStreamSkipsCannedErrorBeforeReplacement(t *testing.T) {
 
 	var emitted strings.Builder
 	model := geminiModel{ModelNumber: 2, Capacity: 1, CapacityField: 12}
-	finalText, _, _, _, _, _, _, err := executeGeminiStream(
+	finalText, _, _, _, _, _, _, _, err := executeGeminiStream(
 		context.Background(),
 		client,
 		"test prompt",
@@ -608,7 +982,7 @@ func TestExecuteGeminiStreamSkipsCannedErrorBeforeReplacement(t *testing.T) {
 		}, nil
 	})
 	emitted.Reset()
-	_, _, _, _, _, _, _, errOnly := executeGeminiStream(
+	_, _, _, _, _, _, _, _, errOnly := executeGeminiStream(
 		context.Background(),
 		client,
 		"test prompt",
@@ -675,7 +1049,7 @@ func TestExecuteGeminiStreamFailureReplyFlag(t *testing.T) {
 				},
 			}
 			var emitted strings.Builder
-			_, _, _, _, _, _, _, err := executeGeminiStream(
+			_, _, _, _, _, _, _, _, err := executeGeminiStream(
 				context.Background(),
 				client,
 				"test prompt",
@@ -718,7 +1092,7 @@ func TestExecuteGeminiStreamFailureReplyFlag(t *testing.T) {
 		},
 	}
 	var emitted strings.Builder
-	finalText, _, _, _, _, _, _, err := executeGeminiStream(
+	finalText, _, _, _, _, _, _, _, err := executeGeminiStream(
 		context.Background(),
 		client,
 		"test prompt",
@@ -737,5 +1111,43 @@ func TestExecuteGeminiStreamFailureReplyFlag(t *testing.T) {
 	}
 	if finalText != normalText || emitted.String() != normalText {
 		t.Errorf("got finalText=%q emitted=%q, want %q", finalText, emitted.String(), normalText)
+	}
+}
+
+func TestBuildGeminiModelHeadersCapacityFieldAbove29(t *testing.T) {
+	model := geminiModel{
+		ModelNumber:   3,
+		Capacity:      7,
+		CapacityField: 35,
+		Language:      "tr",
+		BuildLabel:    "boq_gemini-web-uiserver_20261214.04_p0",
+		Timezone:      "Europe/Istanbul",
+	}
+	headers, err := buildGeminiModelHeaders(model, "req-cap", "gen-cap", 2)
+	if err != nil {
+		t.Fatalf("buildGeminiModelHeaders error: %v", err)
+	}
+
+	var hdr []interface{}
+	if err := json.Unmarshal([]byte(headers["x-goog-ext-525001261-jspb"]), &hdr); err != nil {
+		t.Fatalf("unmarshal header error: %v", err)
+	}
+	if len(hdr) != 35 {
+		t.Fatalf("len(hdr) = %d, want 35", len(hdr))
+	}
+	if v, ok := hdr[34].(float64); !ok || int(v) != 7 {
+		t.Errorf("hdr[34] = %v, want 7 (Capacity at CapacityField-1)", hdr[34])
+	}
+	if hdr[6] != "tr" {
+		t.Errorf("hdr[6] = %v, want 'tr'", hdr[6])
+	}
+	if v, ok := hdr[14].(float64); !ok || int(v) != 3 {
+		t.Errorf("hdr[14] = %v, want 3", hdr[14])
+	}
+	if v, ok := hdr[15].(float64); !ok || int(v) != 2 {
+		t.Errorf("hdr[15] = %v, want 2", hdr[15])
+	}
+	if flags, ok := hdr[28].([]interface{}); !ok || len(flags) != 5 {
+		t.Errorf("hdr[28] = %v, want 5-element feature flags", hdr[28])
 	}
 }

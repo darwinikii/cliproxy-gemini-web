@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -28,7 +29,7 @@ const (
 
 	uploadTimeout = 2 * time.Minute
 
-	defaultRefreshIntervalMinutes = 1440
+	defaultRefreshIntervalMinutes = 15
 	minRefreshIntervalMinutes     = 10
 
 	defaultPushID = "feeds/mcudyrk2a4khkz"
@@ -81,6 +82,13 @@ func (c *CookieStore) CookieHeader() string {
 		parts = append(parts, fmt.Sprintf("__Secure-1PSIDTS=%s", c.Secure1PSIDTS))
 	}
 	return strings.Join(parts, "; ")
+}
+
+// CookieHeader returns the current cookie header in a thread-safe manner.
+func (c *Client) CookieHeader() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cookieHeader
 }
 
 type Client struct {
@@ -211,6 +219,13 @@ func (c *Client) Init(ctx context.Context) error {
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
 
+	if c.anonymous {
+		if err := c.refreshSessionTokenCompat(ctx); err != nil {
+			return err
+		}
+		return nil
+	}
+
 	if pushed, ok := c.loadPushedSession(); ok {
 		c.usePushedSession(pushed)
 	}
@@ -236,8 +251,15 @@ func (c *Client) Init(ctx context.Context) error {
 		}
 	}
 
-	googleURL, _ := url.Parse("https://google.com")
-	c.httpClient.Jar.SetCookies(googleURL, c.cookies.ToHTTPCookies())
+	// Initialize jar with all cookies from configured cookie header (if any)
+	// This ensures all cookies (SAPISID, APISID, NID, __Secure-3PSID, OSID, __Secure-OSID, etc.) are in the jar
+	configuredCookieHeader := c.configuredCookieHeader
+	if configuredCookieHeader != "" {
+		c.syncJarFromHeader(configuredCookieHeader)
+	} else {
+		googleURL, _ := url.Parse("https://google.com")
+		c.httpClient.Jar.SetCookies(googleURL, c.cookies.ToHTTPCookies())
+	}
 
 	configErr := c.refreshSessionTokenCompat(ctx)
 	err := configErr
@@ -267,12 +289,67 @@ func (c *Client) Init(ctx context.Context) error {
 	c.mu.RLock()
 	liveHeader := c.cookieHeader
 	c.mu.RUnlock()
+	if liveHeader != "" {
+		c.syncJarFromHeader(liveHeader)
+	}
 	c.syncCookiePair(liveHeader)
 	_ = c.SaveCachedCookies()
 	c.saveLiveSession()
 
 	c.ensureAutoRefresh()
 	return nil
+}
+
+
+func (c *Client) syncJarFromHeader(header string) {
+	if c.httpClient == nil || c.httpClient.Jar == nil || strings.TrimSpace(header) == "" {
+		return
+	}
+	googleURL, _ := url.Parse("https://google.com")
+	geminiURL, _ := url.Parse("https://gemini.google.com")
+	var googleCookies []*http.Cookie
+	var geminiCookies []*http.Cookie
+	for _, part := range strings.Split(header, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		idx := strings.Index(part, "=")
+		if idx <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(part[:idx])
+		value := strings.TrimSpace(part[idx+1:])
+		if name == "" {
+			continue
+		}
+		if name == "OSID" || name == "__Secure-OSID" || strings.HasPrefix(name, "__Host-") {
+			geminiCookies = append(geminiCookies, &http.Cookie{
+				Name:     name,
+				Value:    value,
+				Path:     "/",
+				Secure:   true,
+				HttpOnly: true,
+				SameSite: http.SameSiteNoneMode,
+			})
+			continue
+		}
+		googleCookies = append(googleCookies, &http.Cookie{
+			Name:     name,
+			Value:    value,
+			Domain:   ".google.com",
+			Path:     "/",
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteNoneMode,
+		})
+	}
+	if len(googleCookies) > 0 {
+		c.httpClient.Jar.SetCookies(googleURL, googleCookies)
+	}
+	if len(geminiCookies) > 0 {
+		c.httpClient.Jar.SetCookies(geminiURL, geminiCookies)
+	}
 }
 
 func (c *Client) ensureAutoRefresh() {
@@ -293,6 +370,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	tmpClient := &http.Client{
 		Transport: c.httpClient.Transport,
 		Timeout:   30 * time.Second,
+		Jar:       nil, // Cookie header is managed explicitly via cookieStr
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return nil
 		},
@@ -305,32 +383,14 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	var commonHeaders map[string]string
 	var hClient *http.Client
 
-	// Skip live pre-hits when using a mock server (baseInitURL != EndpointInit)
-	if c.baseInitURL == EndpointInit {
-		resp1, err := tmpClient.Get("https://www.google.com/")
-		if err == nil {
-			parts := []string{}
-			for _, ck := range resp1.Cookies() {
-				parts = append(parts, fmt.Sprintf("%s=%s", ck.Name, ck.Value))
-				c.httpClient.Jar.SetCookies(resp1.Request.URL, []*http.Cookie{ck})
-			}
-			if len(parts) > 0 {
-				extraCookies = strings.Join(parts, "; ") + "; "
-			}
-			resp1.Body.Close()
+	// Skip live pre-hits when using a mock server (baseInitURL != EndpointInit) or anonymous mode
+	if c.baseInitURL == EndpointInit && !c.anonymous {
+		reqGoogle, err := http.NewRequestWithContext(ctx, "GET", "https://www.google.com/", nil)
+		if err != nil {
+			return fmt.Errorf("failed to create request to google.com: %w", err)
 		}
-
-		c.cookies.mu.RLock()
-		psid := c.cookies.Secure1PSID
-		psidts := c.cookies.Secure1PSIDTS
-		c.cookies.mu.RUnlock()
-		c.mu.RLock()
-		configuredCookieHeader := c.configuredCookieHeader
-		liveAtStart = c.cookieHeader
-		c.mu.RUnlock()
-		cookieStr = mergeCookieHeaders(extraCookies, configuredCookieHeader, fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
-
-		commonHeaders = map[string]string{
+		// Use browser-like headers for navigation
+		browserHeaders := map[string]string{
 			"Accept":                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
 			"Accept-Language":           "en-US,en;q=0.9",
 			"Cache-Control":             "max-age=0",
@@ -344,12 +404,49 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 			"Sec-Fetch-User":            "?1",
 			"Upgrade-Insecure-Requests": "1",
 			"X-Same-Domain":             "1",
-			"User-Agent":                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+			"User-Agent":                DefaultHeaders["User-Agent"],
 		}
+		for k, v := range browserHeaders {
+			reqGoogle.Header.Set(k, v)
+		}
+		// Also send the full cookie header so all cookies are sent
+		c.mu.RLock()
+		configuredCookieHeader := c.configuredCookieHeader
+		c.mu.RUnlock()
+		if configuredCookieHeader != "" {
+			reqGoogle.Header.Set("Cookie", configuredCookieHeader)
+		}
+		resp1, err := tmpClient.Do(reqGoogle)
+		if err == nil {
+			parts := []string{}
+			for _, ck := range resp1.Cookies() {
+				parts = append(parts, fmt.Sprintf("%s=%s", ck.Name, ck.Value))
+				if c.httpClient != nil && c.httpClient.Jar != nil && resp1.Request != nil && resp1.Request.URL != nil {
+					c.httpClient.Jar.SetCookies(resp1.Request.URL, []*http.Cookie{ck})
+				}
+			}
+			if len(parts) > 0 {
+				extraCookies = strings.Join(parts, "; ") + "; "
+			}
+			resp1.Body.Close()
+		}
+
+		c.cookies.mu.RLock()
+		psid := c.cookies.Secure1PSID
+		psidts := c.cookies.Secure1PSIDTS
+		c.cookies.mu.RUnlock()
+		c.mu.RLock()
+		configuredCookieHeader = c.configuredCookieHeader
+		liveAtStart = c.cookieHeader
+		c.mu.RUnlock()
+		cookieStr = mergeCookieHeaders(extraCookies, configuredCookieHeader, fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
+
+		commonHeaders = browserHeaders
 
 		hClient = &http.Client{
 			Transport: c.httpClient.Transport,
 			Timeout:   30 * time.Second,
+			Jar:       nil, // Cookie header is managed explicitly via cookieStr
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return nil
 			},
@@ -363,22 +460,26 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 		resp1Direct, _ := hClient.Do(req1)
 		if resp1Direct != nil {
 			cookieStr, _ = applySetCookies(cookieStr, resp1Direct.Cookies())
-			for _, ck := range resp1Direct.Cookies() {
-				c.httpClient.Jar.SetCookies(resp1Direct.Request.URL, []*http.Cookie{ck})
+			if c.httpClient != nil && c.httpClient.Jar != nil && resp1Direct.Request != nil && resp1Direct.Request.URL != nil {
+				for _, ck := range resp1Direct.Cookies() {
+					c.httpClient.Jar.SetCookies(resp1Direct.Request.URL, []*http.Cookie{ck})
+				}
 			}
 			resp1Direct.Body.Close()
 		}
 	} else {
-		c.cookies.mu.RLock()
-		psid := c.cookies.Secure1PSID
-		psidts := c.cookies.Secure1PSIDTS
-		c.cookies.mu.RUnlock()
-		c.mu.RLock()
-		configuredCookieHeader := c.configuredCookieHeader
-		c.mu.RUnlock()
-		cookieStr = mergeCookieHeaders("", configuredCookieHeader, fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
+		if !c.anonymous {
+			c.cookies.mu.RLock()
+			psid := c.cookies.Secure1PSID
+			psidts := c.cookies.Secure1PSIDTS
+			c.cookies.mu.RUnlock()
+			c.mu.RLock()
+			configuredCookieHeader := c.configuredCookieHeader
+			c.mu.RUnlock()
+			cookieStr = mergeCookieHeaders("", configuredCookieHeader, fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
+		}
 
-		commonHeaders = map[string]string{
+		browserHeaders := map[string]string{
 			"Accept":                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
 			"Accept-Language":           "en-US,en;q=0.9",
 			"Cache-Control":             "max-age=0",
@@ -392,12 +493,14 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 			"Sec-Fetch-User":            "?1",
 			"Upgrade-Insecure-Requests": "1",
 			"X-Same-Domain":             "1",
-			"User-Agent":                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+			"User-Agent":                DefaultHeaders["User-Agent"],
 		}
+		commonHeaders = browserHeaders
 
 		hClient = &http.Client{
 			Transport: c.httpClient.Transport,
 			Timeout:   30 * time.Second,
+			Jar:       nil, // Cookie header is managed explicitly via cookieStr
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return nil
 			},
@@ -410,7 +513,9 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 		req2.Header.Set(k, v)
 	}
 	req2.Header.Set("Sec-Fetch-Site", "same-origin")
-	req2.Header.Set("Cookie", cookieStr)
+	if cookieStr != "" {
+		req2.Header.Set("Cookie", cookieStr)
+	}
 	req2.Header.Set("Referer", "https://gemini.google.com/")
 
 	resp, err := hClient.Do(req2)
@@ -432,17 +537,25 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	body := string(bodyBytes)
 
 	cookieStr, _ = applySetCookies(cookieStr, resp.Cookies())
+	if c.httpClient != nil && c.httpClient.Jar != nil && resp.Request != nil && resp.Request.URL != nil {
+		for _, ck := range resp.Cookies() {
+			c.httpClient.Jar.SetCookies(resp.Request.URL, []*http.Cookie{ck})
+		}
+	}
 
+	atToken := ""
 	matches := accessTokenRegex.FindStringSubmatch(body)
 	if len(matches) < 2 {
 		matches = accessTokenFallbackRegex.FindStringSubmatch(body)
-		if len(matches) < 2 {
-			errMsg := "authentication failed: SNlM0e not found"
-			if strings.Contains(body, "Sign in") || strings.Contains(body, "login") {
-				errMsg = "authentication failed: GEMINI_COOKIES is invalid or expired; copy the complete Cookie header from Gemini Web"
-			}
-			return fmt.Errorf("%s", errMsg)
+	}
+	if len(matches) >= 2 {
+		atToken = matches[1]
+	} else if !c.anonymous {
+		errMsg := "authentication failed: SNlM0e not found"
+		if strings.Contains(body, "Sign in") || strings.Contains(body, "login") {
+			errMsg = "authentication failed: GEMINI_COOKIES is invalid or expired; copy the complete Cookie header from Gemini Web"
 		}
+		return fmt.Errorf("%s", errMsg)
 	}
 
 	pushID := defaultPushID
@@ -469,7 +582,14 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	generationID := c.generationID
 	c.mu.Unlock()
 
-	models, skipped, accountMeta, err := fetchGeminiModelsWithMeta(ctx, hClient, matches[1], cookieStr, buildLabel, sessionID, language, generationID, c.authUser, c.baseBatchExecURL)
+	var models []geminiModel
+	var skipped []string
+	var accountMeta geminiAccountMeta
+	if c.anonymous {
+		models, skipped, accountMeta, err = fetchAnonymousGeminiModels(ctx, hClient, buildLabel, sessionID, language, generationID, c.baseBatchExecURL)
+	} else {
+		models, skipped, accountMeta, err = fetchGeminiModelsWithMeta(ctx, hClient, atToken, cookieStr, buildLabel, sessionID, language, generationID, c.authUser, c.baseBatchExecURL)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to discover Gemini models: %w", err)
 	}
@@ -478,20 +598,26 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	if c.cookieHeader != liveAtStart &&
-		cookieHeaderValue(c.cookieHeader, "__Secure-1PSID") == cookieHeaderValue(cookieStr, "__Secure-1PSID") {
-		cookieStr, _ = applySetCookies(cookieStr, cookieHeaderChanges(liveAtStart, c.cookieHeader))
+	if !c.anonymous {
+		if c.cookieHeader != liveAtStart &&
+			cookieHeaderValue(c.cookieHeader, "__Secure-1PSID") == cookieHeaderValue(cookieStr, "__Secure-1PSID") {
+			cookieStr, _ = applySetCookies(cookieStr, cookieHeaderChanges(liveAtStart, c.cookieHeader))
+		}
+		c.at = atToken
+		c.cookieHeader = cookieStr
+		c.configuredCookieHeader = cookieStr
+		c.tierName = accountMeta.TierName
+		c.policy = accountMeta.Policy
+	} else {
+		c.tierName = "Anonymous"
 	}
-	c.at = matches[1]
-	c.cookieHeader = cookieStr
-	c.configuredCookieHeader = cookieStr
 	c.pushID = pushID
-	c.buildLabel = buildLabel
+	if buildLabel != "" {
+		c.buildLabel = buildLabel
+	}
 	c.sessionID = sessionID
 	c.language = language
 	c.cachedModels = models
-	c.tierName = accountMeta.TierName
-	c.policy = accountMeta.Policy
 	c.healthy = true
 	c.mu.Unlock()
 
@@ -516,10 +642,10 @@ func (c *Client) startAutoRefresh() {
 			c.sessionMu.Unlock()
 
 			if rotateErr != nil {
-				// Log warning
+				log.Printf("gemini-web: cookie rotation warning: %v", rotateErr)
 			}
 			if sessionErr != nil {
-				// Log warning
+				log.Printf("gemini-web: session refresh warning: %v", sessionErr)
 			}
 
 			if sessionErr == nil {
@@ -550,21 +676,23 @@ func (c *Client) rotateCompat() error {
 
 func (c *Client) RotateCookies() error {
 	c.cookies.mu.Lock()
-	defer c.cookies.mu.Unlock()
+	psid := c.cookies.Secure1PSID
+	psidts := c.cookies.Secure1PSIDTS
+	c.cookies.mu.Unlock()
 
 	parts := []string{}
-	if c.cookies.Secure1PSID != "" {
-		parts = append(parts, fmt.Sprintf("__Secure-1PSID=%s", c.cookies.Secure1PSID))
+	if psid != "" {
+		parts = append(parts, fmt.Sprintf("__Secure-1PSID=%s", psid))
 	}
-	if c.cookies.Secure1PSIDTS != "" {
-		parts = append(parts, fmt.Sprintf("__Secure-1PSIDTS=%s", c.cookies.Secure1PSIDTS))
+	if psidts != "" {
+		parts = append(parts, fmt.Sprintf("__Secure-1PSIDTS=%s", psidts))
 	}
 	cookieStr := strings.Join(parts, "; ")
 
 	strBody := `[000,"-0000000000000000000"]`
-	req, _ := http.NewRequest("POST", c.baseRotateURL, strings.NewReader(strBody))
+	req, _ := http.NewRequestWithContext(context.Background(), "POST", c.baseRotateURL, strings.NewReader(strBody))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", DefaultHeaders["User-Agent"])
 	req.Header.Set("Cookie", cookieStr)
 
 	hClient := &http.Client{
@@ -584,19 +712,39 @@ func (c *Client) RotateCookies() error {
 	found := false
 	for _, cookie := range resp.Cookies() {
 		if cookie.Name == "__Secure-1PSIDTS" {
+			c.cookies.mu.Lock()
 			c.cookies.Secure1PSIDTS = cookie.Value
 			c.cookies.UpdatedAt = time.Now()
 			c.cookies.Source = cookieSourceRotation
+			psidts = cookie.Value
 			found = true
-			// Call internal save without locking
-			c.saveCachedCookiesLocked()
+			_ = c.saveCachedCookiesLocked()
+			c.cookies.mu.Unlock()
 		}
-		c.httpClient.Jar.SetCookies(resp.Request.URL, []*http.Cookie{cookie})
+		if c.httpClient != nil && c.httpClient.Jar != nil && resp.Request != nil && resp.Request.URL != nil {
+			c.httpClient.Jar.SetCookies(resp.Request.URL, []*http.Cookie{cookie})
+		}
 	}
 
 	if !found {
 		// Not an error - existing cookie still valid
 	}
+
+	// Update in-memory cookie headers so subsequent requests use fresh cookie immediately
+	c.mu.Lock()
+	// Update cookie header from response cookies, preserving other cookies
+	c.cookieHeader, _ = applySetCookies(c.cookieHeader, resp.Cookies())
+	// Fallback: if header is empty, build from captured psid/psidts
+	if c.cookieHeader == "" && psid != "" {
+		parts := []string{fmt.Sprintf("__Secure-1PSID=%s", psid)}
+		if psidts != "" {
+			parts = append(parts, fmt.Sprintf("__Secure-1PSIDTS=%s", psidts))
+		}
+		c.cookieHeader = strings.Join(parts, "; ")
+	}
+	c.configuredCookieHeader = c.cookieHeader
+	c.mu.Unlock()
+
 	return nil
 }
 
@@ -620,7 +768,7 @@ func (c *Client) saveCachedCookiesLocked() error {
 		"updated_at":       time.Now().UTC().Format(time.RFC3339),
 	}
 	encoded, _ := json.MarshalIndent(data, "", "  ")
-	return os.WriteFile(filename, encoded, 0o600)
+	return writeFileAtomic(filename, encoded, 0o600)
 }
 
 func (c *Client) GetCookies() *CookieStore {
@@ -644,7 +792,14 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) error {
 		}
 	}
 
+	c.syncJarFromHeader(cookieHeader)
+
+	// Save previous cookie state in case refreshSessionToken fails
 	c.cookies.mu.Lock()
+	prevPSID := c.cookies.Secure1PSID
+	prevPSIDTS := c.cookies.Secure1PSIDTS
+	prevSource := c.cookies.Source
+	prevUpdatedAt := c.cookies.UpdatedAt
 	c.cookies.Secure1PSID = ""
 	c.cookies.Secure1PSIDTS = ""
 	c.cookies.Source = cookieSourceAdmin
@@ -659,31 +814,55 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) error {
 	}
 	c.cookies.mu.Unlock()
 
-	googleURL, _ := url.Parse("https://google.com")
-	c.httpClient.Jar.SetCookies(googleURL, c.cookies.ToHTTPCookies())
+	c.mu.Lock()
+	prevConfiguredCookieHeader := c.configuredCookieHeader
+	prevCookieHeader := c.cookieHeader
+	c.configuredCookieHeader = cookieHeader
+	c.cookieHeader = cookieHeader
+	c.mu.Unlock()
 
 	if err := c.refreshSessionToken(ctx); err != nil {
+		c.cookies.mu.Lock()
+		c.cookies.Secure1PSID = prevPSID
+		c.cookies.Secure1PSIDTS = prevPSIDTS
+		c.cookies.Source = prevSource
+		c.cookies.UpdatedAt = prevUpdatedAt
+		c.cookies.mu.Unlock()
+
+		c.mu.Lock()
+		c.configuredCookieHeader = prevConfiguredCookieHeader
+		c.cookieHeader = prevCookieHeader
+		c.mu.Unlock()
+
+		if prevCookieHeader != "" {
+			c.syncJarFromHeader(prevCookieHeader)
+		} else if prevConfiguredCookieHeader != "" {
+			c.syncJarFromHeader(prevConfiguredCookieHeader)
+		}
 		return err
 	}
 
 	c.mu.RLock()
 	liveHeader := c.cookieHeader
 	c.mu.RUnlock()
+	if liveHeader != "" {
+		c.syncJarFromHeader(liveHeader)
+	}
 	c.syncCookiePair(liveHeader)
 	_ = c.SaveCachedCookies()
 	c.saveLiveSession()
-
-	// Update configured cookie header
-	c.mu.Lock()
-	c.configuredCookieHeader = cookieHeader
-	c.mu.Unlock()
 
 	return nil
 }
 
 func (c *Client) Close() {
+	if c == nil {
+		return
+	}
 	c.closeOnce.Do(func() {
-		close(c.stopRefresh)
+		if c.stopRefresh != nil {
+			close(c.stopRefresh)
+		}
 	})
 }
 
@@ -718,15 +897,11 @@ func (c *Client) fetchUsageViaRPC(ctx context.Context) (*GeminiUsageInfo, error)
 	at := c.at
 	buildLabel := c.buildLabel
 	sessionID := c.sessionID
-	cookieHeader := c.cookieHeader
-	if cookieHeader == "" {
-		cookieHeader = c.configuredCookieHeader
-	}
 	authUser := c.authUser
 	baseBatchExecURL := c.baseBatchExecURL
 	c.mu.RUnlock()
 
-	if at == "" || buildLabel == "" || strings.TrimSpace(cookieHeader) == "" {
+	if at == "" || buildLabel == "" {
 		return nil, nil
 	}
 	if baseBatchExecURL == "" {
@@ -752,16 +927,16 @@ func (c *Client) fetchUsageViaRPC(ctx context.Context) (*GeminiUsageInfo, error)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Cookie", cookieHeader)
+	for name, value := range DefaultHeaders {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("Origin", "https://gemini.google.com")
 	req.Header.Set("Referer", "https://gemini.google.com/usage")
-	req.Header.Set("X-Same-Domain", "1")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 	plainClient := &http.Client{
 		Transport: c.httpClient.Transport,
 		Timeout:   10 * time.Second,
+		Jar:       c.httpClient.Jar,
 	}
 	resp, err := plainClient.Do(req)
 	if err != nil {
@@ -802,7 +977,7 @@ func (c *Client) FetchUsageInfo(ctx context.Context) (*GeminiUsageInfo, error) {
 		c.mu.RUnlock()
 		return cached, nil
 	}
-	cookieHeader := c.cookieHeader
+	cookieHeader := c.CookieHeader()
 	if cookieHeader == "" {
 		cookieHeader = c.configuredCookieHeader
 	}
@@ -832,14 +1007,14 @@ func (c *Client) FetchUsageInfo(ctx context.Context) (*GeminiUsageInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Cookie", cookieHeader)
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	for name, value := range DefaultHeaders {
+		req.Header.Set(name, value)
+	}
 
 	plainClient := &http.Client{
 		Transport: c.httpClient.Transport,
 		Timeout:   12 * time.Second,
+		Jar:       c.httpClient.Jar,
 	}
 	resp, err := plainClient.Do(req)
 	if err != nil {
@@ -894,6 +1069,77 @@ func (c *Client) GetSessionInfo() map[string]string {
 	}
 }
 
+func (c *Client) DeleteConversation(ctx context.Context, cid string) error {
+	if cid == "" || c.anonymous {
+		return nil
+	}
+
+	c.mu.RLock()
+	at := c.at
+	buildLabel := c.buildLabel
+	sessionID := c.sessionID
+	authUser := c.authUser
+	baseBatchExecURL := c.baseBatchExecURL
+	c.mu.RUnlock()
+
+	if at == "" || buildLabel == "" {
+		return nil
+	}
+	if baseBatchExecURL == "" {
+		baseBatchExecURL = EndpointBatchExec
+	}
+
+	reqData := [][][]string{
+		{
+			{"GzXR5e", fmt.Sprintf("[\"%s\"]", cid), "null", "generic"},
+		},
+	}
+	reqJSON, err := json.Marshal(reqData)
+	if err != nil {
+		return fmt.Errorf("failed to marshal delete conversation request: %w", err)
+	}
+
+	query := url.Values{
+		"rpcids":      {"GzXR5e"},
+		"source-path": {"/chat"},
+		"bl":          {buildLabel},
+		"hl":          {"en"},
+	}
+	if sessionID != "" {
+		query.Set("f.sid", sessionID)
+	}
+	form := url.Values{
+		"f.req": {string(reqJSON)},
+		"at":    {at},
+	}
+
+	endpoint := geminiAccountURL(baseBatchExecURL, authUser) + "?" + query.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	for name, value := range DefaultHeaders {
+		req.Header.Set(name, value)
+	}
+	req.Header.Set("Origin", "https://gemini.google.com")
+	req.Header.Set("Referer", "https://gemini.google.com/")
+
+	plainClient := &http.Client{
+		Transport: c.httpClient.Transport,
+		Timeout:   10 * time.Second,
+		Jar:       c.httpClient.Jar,
+	}
+	resp, err := plainClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("delete conversation RPC returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func (c *Client) syncCookiePair(cookieHeader string) {
 	if c.cookieCacheDir == "" {
 		return
@@ -913,7 +1159,7 @@ func (c *Client) syncCookiePair(cookieHeader string) {
 		"updated_at":       time.Now().UTC().Format(time.RFC3339),
 	}
 	encoded, _ := json.MarshalIndent(data, "", "  ")
-	_ = os.WriteFile(filename, encoded, 0o600)
+	_ = writeFileAtomic(filename, encoded, 0o600)
 }
 
 func (c *Client) LoadCachedCookies() (string, error) {
@@ -1022,10 +1268,65 @@ func (c *Client) usePushedSession(sessionJSON string) {
 // Client pool and helper functions (used by auth_management.go, plugin.go, tests)
 // ============================================================================
 
+const maxClientPoolSize = 64
+
 var (
-	clientPoolMu sync.RWMutex
-	clientPool   = make(map[string]*Client)
+	clientPoolMu       sync.RWMutex
+	clientPool         = make(map[string]*Client)
+	clientPoolLastUsed = make(map[string]time.Time)
 )
+
+func evictOldestClientsLocked(maxSize int, keepKey string) []*Client {
+	if maxSize <= 0 || len(clientPool) <= maxSize {
+		return nil
+	}
+	var evicted []*Client
+	for len(clientPool) > maxSize {
+		oldestKey := ""
+		var oldestTime time.Time
+		for k := range clientPool {
+			if k == keepKey {
+				continue
+			}
+			t := clientPoolLastUsed[k]
+			if oldestKey == "" || t.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = t
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		if c := clientPool[oldestKey]; c != nil {
+			evicted = append(evicted, c)
+		}
+		delete(clientPool, oldestKey)
+		delete(clientPoolLastUsed, oldestKey)
+	}
+	return evicted
+}
+
+func cleanupClientPool(activeKeys map[string]bool, maxSize int) {
+	var toClose []*Client
+	clientPoolMu.Lock()
+	if activeKeys != nil {
+		for k, c := range clientPool {
+			if !activeKeys[k] {
+				delete(clientPool, k)
+				delete(clientPoolLastUsed, k)
+				if c != nil {
+					toClose = append(toClose, c)
+				}
+			}
+		}
+	}
+	toClose = append(toClose, evictOldestClientsLocked(maxSize, "")...)
+	clientPoolMu.Unlock()
+
+	for _, c := range toClose {
+		c.Close()
+	}
+}
 
 func getClientKey(cfg pluginConfig, authMetadata map[string]any) string {
 	if authMetadata == nil {
@@ -1054,18 +1355,10 @@ func getOrCreateClient(cfg pluginConfig, authMetadata map[string]any) (*Client, 
 
 	key := getClientKey(cfg, authMetadata)
 
-	clientPoolMu.RLock()
-	if client, ok := clientPool[key]; ok {
-		clientPoolMu.RUnlock()
-		return client, nil
-	}
-	clientPoolMu.RUnlock()
-
 	clientPoolMu.Lock()
-	defer clientPoolMu.Unlock()
-
-	// Double-check after acquiring write lock
 	if client, ok := clientPool[key]; ok {
+		clientPoolLastUsed[key] = time.Now()
+		clientPoolMu.Unlock()
 		return client, nil
 	}
 
@@ -1073,10 +1366,18 @@ func getOrCreateClient(cfg pluginConfig, authMetadata map[string]any) (*Client, 
 	anonymous := cfg.AllowAnonymous && cfg.Cookies == "" && cfg.Secure1PSID == ""
 	client, err := NewClient(cfg, anonymous)
 	if err != nil {
+		clientPoolMu.Unlock()
 		return nil, err
 	}
 
 	clientPool[key] = client
+	clientPoolLastUsed[key] = time.Now()
+	evicted := evictOldestClientsLocked(maxClientPoolSize, key)
+	clientPoolMu.Unlock()
+
+	for _, c := range evicted {
+		c.Close()
+	}
 	return client, nil
 }
 
@@ -1107,11 +1408,19 @@ func getPooledClientByKey(key string) (*Client, bool) {
 
 func shutdownAllClients() {
 	clientPoolMu.Lock()
-	defer clientPoolMu.Unlock()
+	toClose := make([]*Client, 0, len(clientPool))
 	for _, c := range clientPool {
-		c.Close()
+		if c != nil {
+			toClose = append(toClose, c)
+		}
 	}
 	clientPool = make(map[string]*Client)
+	clientPoolLastUsed = make(map[string]time.Time)
+	clientPoolMu.Unlock()
+
+	for _, c := range toClose {
+		c.Close()
+	}
 }
 
 // ============================================================================
@@ -1243,9 +1552,12 @@ func (c *Client) saveLiveSession() {
 	if c.cookieCacheDir == "" {
 		return
 	}
-	c.mu.RLock()
+	c.cookies.mu.RLock()
 	psid := c.cookies.Secure1PSID
-	cookieHeader := c.cookieHeader
+	c.cookies.mu.RUnlock()
+
+	c.mu.RLock()
+	cookieHeader := c.CookieHeader()
 	at := c.at
 	pushID := c.pushID
 	buildLabel := c.buildLabel
@@ -1277,5 +1589,5 @@ func (c *Client) saveLiveSession() {
 	}
 
 	encoded, _ := json.MarshalIndent(session, "", "  ")
-	_ = os.WriteFile(filename, encoded, 0o600)
+	_ = writeFileAtomic(filename, encoded, 0o600)
 }

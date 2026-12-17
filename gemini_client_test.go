@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -93,7 +95,7 @@ window.WIZ_global_data = {
 	cfg.Cookies = ""
 	cfg.Secure1PSID = "mock-psid"
 	cfg.Secure1PSIDTS = "mock-psidts"
-	cfg.RefreshIntervalMinutes = 1440
+	cfg.RefreshIntervalMinutes = 45
 
 	client, err := NewClient(cfg, false)
 	if err != nil {
@@ -377,5 +379,455 @@ func TestSAPISIDHash(t *testing.T) {
 	tsHash := strings.Split(parts[1], "_")
 	if len(tsHash) != 2 {
 		t.Errorf("expected timestamp_hash format, got %s", parts[1])
+	}
+}
+
+func TestSyncJarFromHeader(t *testing.T) {
+	cfg := defaultConfig()
+	client, err := NewClient(cfg, false)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	defer client.Close()
+
+	header := "__Secure-1PSID=psid1; OSID=osid1; __Secure-OSID=sec_osid1; __Host-GAPS=host1; NID=nid1"
+	client.syncJarFromHeader(header)
+
+	geminiURL, _ := url.Parse("https://gemini.google.com/app")
+	googleURL, _ := url.Parse("https://accounts.google.com/RotateCookies")
+
+	geminiCookies := make(map[string]string)
+	for _, ck := range client.httpClient.Jar.Cookies(geminiURL) {
+		geminiCookies[ck.Name] = ck.Value
+	}
+	for _, name := range []string{"__Secure-1PSID", "OSID", "__Secure-OSID", "__Host-GAPS", "NID"} {
+		if geminiCookies[name] == "" {
+			t.Errorf("expected cookie %s for gemini.google.com", name)
+		}
+	}
+
+	googleCookies := make(map[string]string)
+	for _, ck := range client.httpClient.Jar.Cookies(googleURL) {
+		googleCookies[ck.Name] = ck.Value
+	}
+	if googleCookies["__Secure-1PSID"] != "psid1" || googleCookies["NID"] != "nid1" {
+		t.Errorf("expected domain cookies on accounts.google.com, got %+v", googleCookies)
+	}
+	for _, hostOnly := range []string{"OSID", "__Secure-OSID", "__Host-GAPS"} {
+		if _, exists := googleCookies[hostOnly]; exists {
+			t.Errorf("host-only cookie %s should not be sent to accounts.google.com", hostOnly)
+		}
+	}
+}
+
+func TestRotateCookiesWritesAtomicCache(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", "__Secure-1PSIDTS=rotated-ts; Domain=.google.com; Path=/; Secure; HttpOnly")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockServer.Close()
+
+	cfg := defaultConfig()
+	cfg.CookieCacheDir = tmpDir
+	cfg.Secure1PSID = "test-psid"
+	cfg.Secure1PSIDTS = "old-ts"
+
+	client, err := NewClient(cfg, false)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	defer client.Close()
+	client.baseRotateURL = mockServer.URL
+
+	if err := client.RotateCookies(); err != nil {
+		t.Fatalf("RotateCookies error: %v", err)
+	}
+	cached, err := client.LoadCachedCookies()
+	if err != nil {
+		t.Fatalf("LoadCachedCookies error: %v", err)
+	}
+	if cached != "rotated-ts" {
+		t.Errorf("cached PSIDTS = %q, want %q", cached, "rotated-ts")
+	}
+}
+
+func TestSyncJarFromHeaderEdgeCases(t *testing.T) {
+	// Nil client/jar/empty header safety
+	nilClient := &Client{}
+	nilClient.syncJarFromHeader("__Secure-1PSID=abc")
+
+	cfg := defaultConfig()
+	client, err := NewClient(cfg, false)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	defer client.Close()
+
+	client.syncJarFromHeader("")
+	client.syncJarFromHeader("   ;  ; ")
+
+	// Malformed pairs, empty values, values containing '=', and __Host- prefix
+	header := "malformed_no_equals; =emptyname;   =spacesname; EMPTY=; __Host-EMPTY=; __Host-TOKEN=abc==; OSID=osid=1; __Secure-OSID=sec_osid; NID=nid=val"
+	client.syncJarFromHeader(header)
+
+	geminiURL, _ := url.Parse("https://gemini.google.com/app")
+	googleURL, _ := url.Parse("https://accounts.google.com/RotateCookies")
+
+	geminiCookies := make(map[string]string)
+	for _, ck := range client.httpClient.Jar.Cookies(geminiURL) {
+		geminiCookies[ck.Name] = ck.Value
+	}
+	if got, ok := geminiCookies["EMPTY"]; !ok || got != "" {
+		t.Errorf("gemini EMPTY cookie = (%q, %v), want (%q, true)", got, ok, "")
+	}
+	if got, ok := geminiCookies["__Host-EMPTY"]; !ok || got != "" {
+		t.Errorf("gemini __Host-EMPTY cookie = (%q, %v), want (%q, true)", got, ok, "")
+	}
+	if got := geminiCookies["__Host-TOKEN"]; got != "abc==" {
+		t.Errorf("gemini __Host-TOKEN = %q, want %q", got, "abc==")
+	}
+	if got := geminiCookies["OSID"]; got != "osid=1" {
+		t.Errorf("gemini OSID = %q, want %q", got, "osid=1")
+	}
+	if got := geminiCookies["__Secure-OSID"]; got != "sec_osid" {
+		t.Errorf("gemini __Secure-OSID = %q, want %q", got, "sec_osid")
+	}
+	if got := geminiCookies["NID"]; got != "nid=val" {
+		t.Errorf("gemini NID = %q, want %q", got, "nid=val")
+	}
+	if _, exists := geminiCookies["malformed_no_equals"]; exists {
+		t.Error("malformed pair should not be stored in jar")
+	}
+	if _, exists := geminiCookies[""]; exists {
+		t.Error("empty cookie name should not be stored in jar")
+	}
+
+	googleCookies := make(map[string]string)
+	for _, ck := range client.httpClient.Jar.Cookies(googleURL) {
+		googleCookies[ck.Name] = ck.Value
+	}
+	if got := googleCookies["NID"]; got != "nid=val" {
+		t.Errorf("accounts NID = %q, want %q", got, "nid=val")
+	}
+	for _, hostOnly := range []string{"OSID", "__Secure-OSID", "__Host-EMPTY", "__Host-TOKEN"} {
+		if _, exists := googleCookies[hostOnly]; exists {
+			t.Errorf("host-only cookie %s leaked to accounts.google.com", hostOnly)
+		}
+	}
+}
+
+func TestUpdateCookiesPreservesHostOnlyOSID(t *testing.T) {
+	var seenAppCookies []string
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app", "/app?hl=en":
+			seenAppCookies = append(seenAppCookies, r.Header.Get("Cookie"))
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<script>window.WIZ_global_data={"SNlM0e":"at-1","qKIAYe":"feeds/p","cfb2h":"bl","FdrFJe":"sid","TuX5cc":"en"};</script>`))
+		case "/_/BardChatUi/data/batchexecute":
+			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+			_, _ = w.Write([]byte(")]}'\n" + `[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"gemini-2.5-flash\",\"Flash\",\"Gemini 2.5 Flash\",null,null,null,null,null,null,null,null,null,null,null,null,null,null,1]],null,[106]]",null,null,null,"generic"]]]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockServer.Close()
+
+	t.Run("first update keeps OSID and __Secure-OSID host-only on gemini.google.com", func(t *testing.T) {
+		seenAppCookies = nil
+		cfg := defaultConfig()
+		client, err := NewClient(cfg, false)
+		if err != nil {
+			t.Fatalf("NewClient error: %v", err)
+		}
+		defer client.Close()
+		client.baseInitURL = mockServer.URL + "/app"
+		client.baseBatchExecURL = mockServer.URL + "/_/BardChatUi/data/batchexecute"
+
+		err = client.UpdateCookies(context.Background(), "__Secure-1PSID=psid-1; __Secure-1PSIDTS=ts-1; OSID=osid-1; __Secure-OSID=sec-osid-1; NID=nid-1")
+		if err != nil {
+			t.Fatalf("UpdateCookies error: %v", err)
+		}
+
+		geminiURL, _ := url.Parse("https://gemini.google.com/app")
+		accountsURL, _ := url.Parse("https://accounts.google.com/RotateCookies")
+
+		geminiCookies := make(map[string]string)
+		for _, ck := range client.httpClient.Jar.Cookies(geminiURL) {
+			geminiCookies[ck.Name] = ck.Value
+		}
+		if geminiCookies["OSID"] != "osid-1" || geminiCookies["__Secure-OSID"] != "sec-osid-1" {
+			t.Errorf("expected OSID and __Secure-OSID on gemini.google.com, got %+v", geminiCookies)
+		}
+
+		accountsCookies := make(map[string]string)
+		for _, ck := range client.httpClient.Jar.Cookies(accountsURL) {
+			accountsCookies[ck.Name] = ck.Value
+		}
+		if _, exists := accountsCookies["OSID"]; exists {
+			t.Error("OSID must remain host-only and not be sent to accounts.google.com")
+		}
+		if _, exists := accountsCookies["__Secure-OSID"]; exists {
+			t.Error("__Secure-OSID must remain host-only and not be sent to accounts.google.com")
+		}
+		if accountsCookies["__Secure-1PSID"] != "psid-1" || accountsCookies["NID"] != "nid-1" {
+			t.Errorf("expected domain cookies on accounts.google.com, got %+v", accountsCookies)
+		}
+	})
+
+	t.Run("subsequent update replaces prior OSID and __Secure-OSID instead of reverting", func(t *testing.T) {
+		seenAppCookies = nil
+		cfg := defaultConfig()
+		cfg.Cookies = "__Secure-1PSID=old-psid; __Secure-1PSIDTS=old-ts; OSID=old-osid; __Secure-OSID=old-sec-osid"
+		client, err := NewClient(cfg, false)
+		if err != nil {
+			t.Fatalf("NewClient error: %v", err)
+		}
+		defer client.Close()
+		client.baseInitURL = mockServer.URL + "/app"
+		client.baseBatchExecURL = mockServer.URL + "/_/BardChatUi/data/batchexecute"
+
+		err = client.UpdateCookies(context.Background(), "__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts; OSID=new-osid; __Secure-OSID=new-sec-osid")
+		if err != nil {
+			t.Fatalf("UpdateCookies error: %v", err)
+		}
+
+		if len(seenAppCookies) == 0 || !strings.Contains(seenAppCookies[0], "OSID=new-osid") {
+			t.Errorf("refreshSessionToken sent stale Cookie header to /app: %v", seenAppCookies)
+		}
+
+		geminiURL, _ := url.Parse("https://gemini.google.com/app")
+		geminiCookies := make(map[string]string)
+		for _, ck := range client.httpClient.Jar.Cookies(geminiURL) {
+			geminiCookies[ck.Name] = ck.Value
+		}
+		if geminiCookies["OSID"] != "new-osid" {
+			t.Errorf("gemini OSID = %q, want %q", geminiCookies["OSID"], "new-osid")
+		}
+		if geminiCookies["__Secure-OSID"] != "new-sec-osid" {
+			t.Errorf("gemini __Secure-OSID = %q, want %q", geminiCookies["__Secure-OSID"], "new-sec-osid")
+		}
+	})
+}
+
+func TestRotateCookiesLockSafety(t *testing.T) {
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	var callNum int
+	var callMu sync.Mutex
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callMu.Lock()
+		callNum++
+		n := callNum
+		callMu.Unlock()
+		if n == 1 {
+			close(inFlight)
+			<-release
+		}
+		w.Header().Set("Set-Cookie", fmt.Sprintf("__Secure-1PSIDTS=rotated-%d; Domain=.google.com; Path=/; Secure; HttpOnly", n))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockServer.Close()
+
+	cfg := defaultConfig()
+	cfg.Secure1PSID = "psid-lock"
+	cfg.Secure1PSIDTS = "ts-initial"
+	client, err := NewClient(cfg, false)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	defer client.Close()
+	client.baseRotateURL = mockServer.URL
+	client.mu.Lock()
+	client.cookieHeader = "OSID=keep-osid; __Secure-1PSID=psid-lock; __Secure-1PSIDTS=ts-initial"
+	client.mu.Unlock()
+
+	rotateDone := make(chan error, 1)
+	go func() {
+		rotateDone <- client.RotateCookies()
+	}()
+
+	<-inFlight
+	// GetCookies and CookieHeader must not deadlock while RotateCookies HTTP request is in-flight
+	readDone := make(chan struct{})
+	go func() {
+		_ = client.GetCookies()
+		_ = client.CookieHeader()
+		_ = client.GetSessionInfo()
+		close(readDone)
+	}()
+
+	select {
+	case <-readDone:
+	case <-time.After(1 * time.Second):
+		close(release)
+		t.Fatal("GetCookies/CookieHeader blocked while RotateCookies HTTP request was in flight")
+	}
+
+	close(release)
+	if err := <-rotateDone; err != nil {
+		t.Fatalf("RotateCookies error: %v", err)
+	}
+	if !strings.Contains(client.CookieHeader(), "OSID=keep-osid") {
+		t.Errorf("expected RotateCookies to preserve OSID in cookieHeader, got %q", client.CookieHeader())
+	}
+
+	// Concurrent RotateCookies + readers
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = client.RotateCookies()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = client.GetCookies()
+			_ = client.CookieHeader()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestCleanupClientPoolAndCloseIdempotency(t *testing.T) {
+	shutdownAllClients()
+	t.Cleanup(shutdownAllClients)
+
+	// Nil and empty client Close() safety + idempotency
+	var nilClient *Client
+	nilClient.Close()
+	(&Client{}).Close()
+
+	c, err := NewClient(defaultConfig(), true)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	c.Close()
+	c.Close()
+	c.Close()
+	select {
+	case <-c.stopRefresh:
+	default:
+		t.Fatal("expected stopRefresh channel to be closed after Close()")
+	}
+
+	// Populate pool and test activeKeys pruning
+	cfg := defaultConfig()
+	c1, _ := getOrCreateClient(cfg, map[string]any{"cookies": "c1"})
+	c2, _ := getOrCreateClient(cfg, map[string]any{"cookies": "c2"})
+	c3, _ := getOrCreateClient(cfg, map[string]any{"cookies": "c3"})
+
+	k1 := getClientKey(cfg, map[string]any{"cookies": "c1"})
+	k2 := getClientKey(cfg, map[string]any{"cookies": "c2"})
+	k3 := getClientKey(cfg, map[string]any{"cookies": "c3"})
+
+	cleanupClientPool(map[string]bool{k1: true, k3: true}, maxClientPoolSize)
+	if _, ok := getPooledClientByKey(k1); !ok {
+		t.Error("expected k1 to stay in pool")
+	}
+	if _, ok := getPooledClientByKey(k2); ok {
+		t.Error("expected k2 to be evicted from pool")
+	}
+	if _, ok := getPooledClientByKey(k3); !ok {
+		t.Error("expected k3 to stay in pool")
+	}
+	select {
+	case <-c2.stopRefresh:
+	default:
+		t.Error("expected evicted client c2 to be closed")
+	}
+	select {
+	case <-c1.stopRefresh:
+		t.Error("expected kept client c1 to remain open")
+	default:
+	}
+
+	// Test LRU maxSize eviction
+	c4, _ := getOrCreateClient(cfg, map[string]any{"cookies": "c4"})
+	k4 := getClientKey(cfg, map[string]any{"cookies": "c4"})
+
+	now := time.Now()
+	clientPoolMu.Lock()
+	clientPoolLastUsed[k1] = now.Add(-30 * time.Minute) // oldest
+	clientPoolLastUsed[k3] = now.Add(-10 * time.Minute)
+	clientPoolLastUsed[k4] = now
+	clientPoolMu.Unlock()
+
+	cleanupClientPool(nil, 2)
+	if _, ok := getPooledClientByKey(k1); ok {
+		t.Error("expected oldest client k1 to be LRU evicted")
+	}
+	if _, ok := getPooledClientByKey(k3); !ok {
+		t.Error("expected k3 to remain after LRU eviction to size 2")
+	}
+	if _, ok := getPooledClientByKey(k4); !ok {
+		t.Error("expected newest client k4 to remain after LRU eviction to size 2")
+	}
+	select {
+	case <-c1.stopRefresh:
+	default:
+		t.Error("expected LRU-evicted client c1 to be closed")
+	}
+	select {
+	case <-c3.stopRefresh:
+		t.Error("expected k3 to remain open")
+	default:
+	}
+	select {
+	case <-c4.stopRefresh:
+		t.Error("expected k4 to remain open")
+	default:
+	}
+}
+
+func TestAnonymousClientInitDynamicDiscovery(t *testing.T) {
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app", "/app?hl=en":
+			// No SNlM0e in anonymous HTML, only cfb2h, FdrFJe, TuX5cc
+			html := `<script>window.WIZ_global_data={"cfb2h":"mock-anon-bl","FdrFJe":"mock-anon-sid","TuX5cc":"en"};</script>`
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(html))
+		case "/_/BardChatUi/data/batchexecute":
+			if gotCookie := r.Header.Get("Cookie"); gotCookie != "" {
+				t.Errorf("expected no Cookie header for anonymous otAQ7b, got %q", gotCookie)
+			}
+			response := `)]}'
+[[["wrb.fr","otAQ7b","[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000,[[\"cf41b0e0dd7d53e5\",\"Auto\",\"Auto desc\",null,null,null,null,null,null,null,null,null,\"Auto\",null,null,null,null,6,null,\"Auto\"]]]",null,null,null,"generic"]]]`
+			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+			_, _ = w.Write([]byte(response))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockServer.Close()
+
+	cfg := defaultConfig()
+	cfg.AllowAnonymous = true
+	client, err := NewClient(cfg, true)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	defer client.Close()
+	client.baseInitURL = mockServer.URL + "/app"
+	client.baseBatchExecURL = mockServer.URL + "/_/BardChatUi/data/batchexecute"
+
+	if err := client.Init(context.Background()); err != nil {
+		t.Fatalf("anonymous Init error: %v", err)
+	}
+	if !client.IsHealthy() {
+		t.Error("expected anonymous client to be healthy after Init")
+	}
+	if tier, _ := client.GetAccountTier(); tier != "Anonymous" {
+		t.Errorf("tier = %q, want Anonymous", tier)
+	}
+	if client.buildLabel != "mock-anon-bl" || client.sessionID != "mock-anon-sid" {
+		t.Errorf("unexpected buildLabel=%q sessionID=%q", client.buildLabel, client.sessionID)
+	}
+	models := client.ListModels()
+	if len(models) != 1 || models[0].ID != geminiAutoModelID {
+		t.Fatalf("ListModels() = %+v, want [gemini-auto]", models)
 	}
 }

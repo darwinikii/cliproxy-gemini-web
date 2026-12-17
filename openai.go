@@ -36,10 +36,14 @@ type chatMessage struct {
 }
 
 type openAIToolCall struct {
-	Index    int                    `json:"index,omitempty"`
+	Index    *int                   `json:"index,omitempty"`
 	ID       string                 `json:"id"`
 	Type     string                 `json:"type"`
 	Function openAIFunctionCallDesc `json:"function"`
+}
+
+func intPtr(v int) *int {
+	return &v
 }
 
 type openAIFunctionCallDesc struct {
@@ -1269,9 +1273,8 @@ func parseTagToolCalls(text string, tools []json.RawMessage) ([]openAIToolCall, 
 						}
 					}
 					toolCalls = append(toolCalls, openAIToolCall{
-						Index: len(toolCalls),
-						ID:    fmt.Sprintf("call_%s", generateShortID()),
-						Type:  "function",
+						ID:   fmt.Sprintf("call_%s", generateShortID()),
+						Type: "function",
 						Function: openAIFunctionCallDesc{
 							Name:      toolName,
 							Arguments: argsJSON,
@@ -1629,9 +1632,8 @@ func parseFunctionCallsXML(text string, tools []json.RawMessage) ([]openAIToolCa
 			}
 
 			toolCalls = append(toolCalls, openAIToolCall{
-				Index: len(toolCalls),
-				ID:    fmt.Sprintf("call_%s", generateShortID()),
-				Type:  "function",
+				ID:   fmt.Sprintf("call_%s", generateShortID()),
+				Type: "function",
 				Function: openAIFunctionCallDesc{
 					Name:      invName,
 					Arguments: argsJSON,
@@ -1668,12 +1670,60 @@ func parseToolCallsFromResponse(text string) ([]openAIToolCall, string, bool) {
 	return parseToolCallsWithSchema(text, nil)
 }
 
+var promptTagReplacer = strings.NewReplacer(
+	"<|im_start|>assistant\r\n", "",
+	"<|im_start|>assistant\n", "",
+	"<|im_start|>assistant", "",
+	"<|im_start|>user\r\n", "",
+	"<|im_start|>user\n", "",
+	"<|im_start|>user", "",
+	"<|im_start|>system\r\n", "",
+	"<|im_start|>system\n", "",
+	"<|im_start|>system", "",
+	"<|im_start|>tool\r\n", "",
+	"<|im_start|>tool\n", "",
+	"<|im_start|>tool", "",
+	"<|im_start|>", "",
+	"<|im_end|>", "",
+)
+
+func stripPromptTagHallucinations(text string) string {
+	if !strings.Contains(text, "<|im_") {
+		return text
+	}
+	for {
+		idx := strings.Index(text, "<|im_start|>tool")
+		if idx < 0 {
+			break
+		}
+		prefix := text[:idx]
+		rest := text[idx+len("<|im_start|>tool"):]
+		if asstIdx := strings.Index(rest, "<|im_start|>assistant"); asstIdx >= 0 {
+			suffix := rest[asstIdx+len("<|im_start|>assistant"):]
+			suffix = strings.TrimPrefix(suffix, "\r\n")
+			suffix = strings.TrimPrefix(suffix, "\n")
+			cleanPrefix := strings.TrimRight(promptTagReplacer.Replace(prefix), " \t\r\n")
+			if cleanPrefix != "" && strings.TrimSpace(suffix) != "" {
+				text = cleanPrefix + "\n" + suffix
+			} else {
+				text = cleanPrefix + suffix
+			}
+		} else {
+			text = prefix
+			break
+		}
+	}
+	text = promptTagReplacer.Replace(text)
+	return strings.TrimSpace(text)
+}
+
 func parseToolCallsWithSchema(text string, tools []json.RawMessage) ([]openAIToolCall, string, bool) {
 	if strings.Contains(text, "<function_calls>") {
-		return parseFunctionCallsXML(text, tools)
+		calls, clean, ok := parseFunctionCallsXML(text, tools)
+		return calls, stripPromptTagHallucinations(clean), ok
 	}
 	if calls, clean, ok := parseTagToolCalls(text, tools); ok {
-		return calls, clean, true
+		return calls, stripPromptTagHallucinations(clean), true
 	}
 	payloads := fencedToolCallPayloads(text)
 	for _, payload := range payloads {
@@ -1682,21 +1732,20 @@ func parseToolCallsWithSchema(text string, tools []json.RawMessage) ([]openAIToo
 			continue
 		}
 		var toolCalls []openAIToolCall
-		for i, c := range candidates {
+		for _, c := range candidates {
 			toolCalls = append(toolCalls, openAIToolCall{
-				Index: i,
-				ID:    fmt.Sprintf("call_%s", generateShortID()),
-				Type:  "function",
+				ID:   fmt.Sprintf("call_%s", generateShortID()),
+				Type: "function",
 				Function: openAIFunctionCallDesc{
 					Name:      c.Name,
 					Arguments: normalizeArguments(c.Arguments),
 				},
 			})
 		}
-		cleanText := stripToolCallFences(text)
+		cleanText := stripPromptTagHallucinations(stripToolCallFences(text))
 		return toolCalls, cleanText, true
 	}
-	return nil, text, false
+	return nil, stripPromptTagHallucinations(text), false
 }
 
 func stripToolCallFences(text string) string {
@@ -1736,7 +1785,12 @@ func buildOpenAIResponse(modelID, content, reasoningContent, conversationID stri
 		choice["message"].(map[string]any)["reasoning_content"] = reasoningContent
 	}
 	if len(toolCalls) > 0 {
-		choice["message"].(map[string]any)["tool_calls"] = toolCalls
+		outCalls := make([]openAIToolCall, len(toolCalls))
+		for i, tc := range toolCalls {
+			tc.Index = nil
+			outCalls[i] = tc
+		}
+		choice["message"].(map[string]any)["tool_calls"] = outCalls
 		choice["finish_reason"] = "tool_calls"
 	}
 
@@ -1760,6 +1814,9 @@ func buildOpenAIResponse(modelID, content, reasoningContent, conversationID stri
 
 func buildOpenAIStreamChunk(id, modelID, contentDelta, reasoningDelta, conversationID string, toolCalls []openAIToolCall, finishReason string, isFirst bool, created int64) ([]byte, error) {
 	delta := map[string]any{}
+	if isFirst && finishReason == "" {
+		delta["role"] = "assistant"
+	}
 	if contentDelta != "" {
 		delta["content"] = contentDelta
 	}
@@ -1767,7 +1824,16 @@ func buildOpenAIStreamChunk(id, modelID, contentDelta, reasoningDelta, conversat
 		delta["reasoning_content"] = reasoningDelta
 	}
 	if len(toolCalls) > 0 {
-		delta["tool_calls"] = toolCalls
+		outCalls := make([]openAIToolCall, len(toolCalls))
+		for i, tc := range toolCalls {
+			if tc.Index == nil {
+				tc.Index = intPtr(i)
+			} else {
+				tc.Index = intPtr(*tc.Index)
+			}
+			outCalls[i] = tc
+		}
+		delta["tool_calls"] = outCalls
 	}
 
 	choice := map[string]any{
@@ -1785,7 +1851,7 @@ func buildOpenAIStreamChunk(id, modelID, contentDelta, reasoningDelta, conversat
 		"model":   modelID,
 		"choices": []any{choice},
 	}
-	if isFirst && conversationID != "" {
+	if (isFirst || finishReason != "") && conversationID != "" {
 		chunk["conversation_id"] = conversationID
 	}
 	return json.Marshal(chunk)

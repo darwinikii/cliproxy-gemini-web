@@ -9,7 +9,13 @@ dist/
 
 # Test files
 *.test
+*.test.exe
 *.out
+
+# Local / temporary artifacts
+tempchrome-mcp.log
+.mcp.json
+scripts/waa-*.json
 
 # IDE
 .vscode/

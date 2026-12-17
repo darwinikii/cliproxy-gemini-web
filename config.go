@@ -22,54 +22,56 @@ const (
 var pluginVersion = "0.1.0"
 
 type pluginConfig struct {
-	Cookies                 string
-	Secure1PSID             string
-	Secure1PSIDTS           string
-	AuthUser                string
-	AllowAnonymous          bool
-	TemporaryChats          bool
-	SaveHistory             bool
-	RefreshIntervalMinutes  int
-	MaxRetries              int
-	FirstResponseTimeout    string
-	StreamIdleTimeout       string
-	RequestTimeout          string
-	Proxy                   string
-	DefaultModel            string
-	ReasoningEffort         string
-	GeminiBL                string
-	CookieCacheDir          string
-	ErrorReplies            []string
-	MaxPromptBytes          int
-	MaxPromptAction         string
-	StreamKeepaliveInterval string
-	SessionIdleTTL          string
-	SessionOneshotTTL       string
-	SessionCacheSize        int
+	Cookies                   string
+	Secure1PSID               string
+	Secure1PSIDTS             string
+	AuthUser                  string
+	AllowAnonymous            bool
+	TemporaryChats            bool
+	SaveHistory               bool
+	RefreshIntervalMinutes    int
+	MaxRetries                int
+	FirstResponseTimeout      string
+	StreamIdleTimeout         string
+	RequestTimeout            string
+	Proxy                     string
+	DefaultModel              string
+	ReasoningEffort           string
+	GeminiBL                  string
+	CookieCacheDir            string
+	ErrorReplies              []string
+	MaxPromptBytes            int
+	MaxPromptAction           string
+	StreamKeepaliveInterval   string
+	SessionIdleTTL            string
+	SessionOneshotTTL         string
+	SessionCacheSize          int
+	AutoDeleteExpiredSessions bool `yaml:"auto_delete_expired_sessions"`
 	// Internal: populated from host config
 	AuthDir string
 }
 
 func defaultConfig() pluginConfig {
 	return pluginConfig{
-		RefreshIntervalMinutes:  1440,
-		MaxRetries:              3,
-		FirstResponseTimeout:    "180s",
-		StreamIdleTimeout:       "60s",
-		RequestTimeout:          "5m",
-		DefaultModel:            "gemini-auto",
-		GeminiBL:                "boq_assistant-bard-web-server_20260716.08_p0",
-		ReasoningEffort:         "",
-		AllowAnonymous:          false,
-		TemporaryChats:          false,
-		SaveHistory:             true,
-		ErrorReplies:            nil,
-		MaxPromptBytes:          180000,
-		MaxPromptAction:         "stage",
-		StreamKeepaliveInterval: "15s",
-		SessionIdleTTL:          "6h",
-		SessionOneshotTTL:       "30m",
-		SessionCacheSize:        512,
+		RefreshIntervalMinutes:    45,
+		MaxRetries:                3,
+		FirstResponseTimeout:      "180s",
+		StreamIdleTimeout:         "60s",
+		RequestTimeout:            "5m",
+		DefaultModel:              "gemini-auto",
+		GeminiBL:                  "boq_gemini-web-uiserver_20261207.02_p0",
+		ReasoningEffort:           "",
+		AllowAnonymous:            false,
+		TemporaryChats:            false,
+		SaveHistory:               true,
+		ErrorReplies:              nil,
+		MaxPromptBytes:            180000,
+		MaxPromptAction:           "stage",
+		StreamKeepaliveInterval:   "15s",
+		SessionIdleTTL:            "6h",
+		SessionOneshotTTL:         "30m",
+		SessionCacheSize:          512,
+		AutoDeleteExpiredSessions: false,
 	}
 }
 
@@ -243,6 +245,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: invalid session_cache_size %q: must be an integer >= 16", lineNo+1, value)
 			}
 			cfg.SessionCacheSize = parsed
+		case "auto_delete_expired_sessions":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: auto_delete_expired_sessions must be true or false", lineNo+1)
+			}
+			cfg.AutoDeleteExpiredSessions = parsed
 		case "error_replies":
 			// Handle YAML literal block (|) and regular lines
 			if value == "|" || value == "" {

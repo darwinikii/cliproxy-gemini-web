@@ -69,7 +69,7 @@ func TestAutoSessionToolCallLoop(t *testing.T) {
 	}
 	toolCalls := []openAIToolCall{
 		{
-			Index: 0,
+			Index: intPtr(0),
 			ID:    "call_xyz123",
 			Type:  "function",
 			Function: openAIFunctionCallDesc{
@@ -185,7 +185,7 @@ func TestAutoSessionHermesToolCallCanonicalization(t *testing.T) {
 	}
 	toolCalls := []openAIToolCall{
 		{
-			Index: 1,
+			Index: intPtr(1),
 			ID:    "call_hermes_1",
 			Type:  "function",
 			Function: openAIFunctionCallDesc{
@@ -330,7 +330,7 @@ func TestAutoSessionToolCallEmptyStoredContentMatch(t *testing.T) {
 	}
 	toolCalls := []openAIToolCall{
 		{
-			Index: 0,
+			Index: intPtr(0),
 			ID:    "call_ls_1",
 			Type:  "function",
 			Function: openAIFunctionCallDesc{
@@ -583,5 +583,56 @@ func TestSessionDualTTLAndEvictionPreference(t *testing.T) {
 
 	if _, _, _, _, ok := lookupAutoSession("gemini-4-neon", agentFollowup); !ok {
 		t.Error("expected older tool-using agent session to be preserved while newer one-shot sessions are evicted first")
+	}
+}
+
+func TestAutoSessionIgnoresVolatileToolCallID(t *testing.T) {
+	resetConvSessionCache()
+
+	clientKey := "cookie:account-volatile-id"
+	model := "gemini-4-neon"
+
+	turn1 := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"Read main.go"`)},
+	}
+	storedToolCalls := []openAIToolCall{
+		{
+			Index: intPtr(0),
+			ID:    "call_abc",
+			Type:  "function",
+			Function: openAIFunctionCallDesc{
+				Name:      "read_file",
+				Arguments: `{"path":"main.go"}`,
+			},
+		},
+	}
+	storeAutoSession(clientKey, model, turn1, "", storedToolCalls, "c_volatile", "r_volatile", "rc_volatile", "hash_v")
+
+	turn2 := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"Read main.go"`)},
+		{
+			Role:      "assistant",
+			ToolCalls: json.RawMessage(`[{"id":"call_xyz","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"main.go\"}"}}]`),
+		},
+		{
+			Role:       "tool",
+			Name:       "read_file",
+			ToolCallID: "call_xyz",
+			Content:    json.RawMessage(`"package main"`),
+		},
+	}
+
+	pinnedKey, _, convID, matchedIdx, ok := lookupAutoSession(model, turn2)
+	if !ok {
+		t.Fatal("expected lookupAutoSession to match despite differing tool call IDs")
+	}
+	if pinnedKey != clientKey {
+		t.Errorf("pinnedKey = %q, want %q", pinnedKey, clientKey)
+	}
+	if convID != "c_volatile|r_volatile|rc_volatile" {
+		t.Errorf("convID = %q, want %q", convID, "c_volatile|r_volatile|rc_volatile")
+	}
+	if matchedIdx != 1 {
+		t.Errorf("matchedIdx = %d, want 1", matchedIdx)
 	}
 }
