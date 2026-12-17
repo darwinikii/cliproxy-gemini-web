@@ -17,6 +17,18 @@ tempchrome-mcp.log
 .mcp.json
 scripts/waa-*.json
 
+# Agent config, research notes, and CDP/WAA capture scripts
+.claude/
+CLAUDE.md
+WAA-TOKEN-*.md
+scripts/analyze-*.cjs
+scripts/analyze-*.mjs
+scripts/capture-*.mjs
+scripts/cdp*.mjs
+scripts/decode-*.mjs
+scripts/decode-*.cjs
+scripts/waa-capture.mjs
+
 # IDE
 .vscode/
 .idea/
