@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- `windows/arm64` release build support via `zig cc` (6 total release platforms)
+- `max_prompt_action: stage` option to upload oversized prompts as `prompt_context.txt`
+- Dynamic anonymous model discovery and anonymous client initialization guard (`ensureAnonymousInit`)
+- Non-CGO build stub (`callhost_stub.go`) and `.gitattributes` LF normalization
+- Expanded unit test coverage (`gemini_upload_test.go`, `quota_test.go`, `gemini_client_test.go`, `openai_test.go`, `plugin_test.go`)
+
+### Changed
+
+- Refactored prompt builder to ChatML format with trailing tool protocol and `<function_calls>`/`[Result]` history
+- Always include full tool schemas on resumed turns and clarify no tool-call limit in active tools reminder footer
+- Updated README with `darwinikii` repository URLs, 6 platforms, and new features
+- Scoped CI workflow to `pull_request` and `workflow_dispatch`
+
+### Fixed
+
+- Hardened Gemini Web session/cookie sync, thread-safe cookie rotation (`RotateCookiesSafe`), and jar synchronization
+- Fixed `525001261` payload indices and OpenAI tool streaming heartbeat
+- Detected Gemini Web `FailureReply` via `payload[31]` metadata flag instead of text prefix heuristic
+- Prevented canned error reply chunks from leaking before replacement stream candidates
+- Stripped Gemini Web `ElicitationsGroup` and `Elicitation` UI tags from responses
+
 ## [0.1.0] - 2026-01-15
 
 ### Added
