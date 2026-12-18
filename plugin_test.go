@@ -1761,3 +1761,169 @@ func TestExecuteStreamOpenAIHeartbeatDuringSlowThinking(t *testing.T) {
 		t.Error("expected data: [DONE]")
 	}
 }
+
+func TestExecuteNonStreamMalformedToolCallRetry(t *testing.T) {
+	openFC := "<function_calls>"
+	closeFC := "</" + "function_calls>"
+	closeInv := "</" + "invoke>"
+	closeParm := "</" + "parameter>"
+
+	malformed := openFC + `<invoke name="get_weather"><city>Istanbul</city>` + closeInv + closeFC
+	fixed := openFC + `<invoke name="get_weather"><parameter name="city">Istanbul` + closeParm + closeInv + closeFC
+
+	var calls int
+	var mu sync.Mutex
+	_, authMeta := setupTestStreamToolClient(t, streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		text := malformed
+		if n >= 2 {
+			text = fixed
+		}
+		body := ")]}'\n" + makeTestStreamFrame(text, "") + "[\"e\",4,null,null,123]\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     make(http.Header),
+		}, nil
+	}))
+
+	reqPayload, _ := json.Marshal(map[string]any{
+		"model":    "gemini-2.5-flash",
+		"stream":   false,
+		"messages": []map[string]string{{"role": "user", "content": "Weather in Istanbul?"}},
+		"tools": []map[string]any{{
+			"type": "function",
+			"function": map[string]any{
+				"name": "get_weather",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"city": map[string]any{"type": "string"}},
+				},
+			},
+		}},
+	})
+
+	resp, err := executeNonStream(rpcExecutorRequest{
+		AuthMetadata: authMeta,
+		Model:        "gemini-2.5-flash",
+		Format:       "chat-completions",
+		Stream:       false,
+		Payload:      reqPayload,
+	})
+	if err != nil {
+		t.Fatalf("executeNonStream error: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected exactly 2 upstream calls (1 initial + 1 retry), got %d", calls)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(resp.Payload, &parsed); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	choice := parsed["choices"].([]any)[0].(map[string]any)
+	if choice["finish_reason"] != "tool_calls" {
+		t.Errorf("finish_reason = %v, want tool_calls", choice["finish_reason"])
+	}
+	msg := choice["message"].(map[string]any)
+	tcs, _ := msg["tool_calls"].([]any)
+	if len(tcs) != 1 {
+		t.Fatalf("expected 1 tool call after retry, got %+v", tcs)
+	}
+}
+
+func TestExecuteStreamMalformedToolCallRetry(t *testing.T) {
+	openFC := "<function_calls>"
+	closeFC := "</" + "function_calls>"
+	closeInv := "</" + "invoke>"
+	closeParm := "</" + "parameter>"
+
+	malformed := openFC + `<invoke name="get_weather"><city>Ankara</city>` + closeInv + closeFC
+	fixed := openFC + `<invoke name="get_weather"><parameter name="city">Ankara` + closeParm + closeInv + closeFC
+
+	var eventsMu sync.Mutex
+	var events []capturedStreamEvent
+	prevCallHost := callHostFn
+	callHostFn = func(method string, payload any) (json.RawMessage, error) {
+		if v, ok := payload.(streamEmitRequest); ok {
+			eventsMu.Lock()
+			events = append(events, capturedStreamEvent{method: method, payload: string(v.Payload)})
+			eventsMu.Unlock()
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { callHostFn = prevCallHost })
+
+	var calls int
+	var mu sync.Mutex
+	cfg, authMeta := setupTestStreamToolClient(t, streamMockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		text := malformed
+		if n >= 2 {
+			text = fixed
+		}
+		body := ")]}'\n" + makeTestStreamFrame(text, "") + "[\"e\",4,null,null,123]\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     make(http.Header),
+		}, nil
+	}))
+	cfg.TemporaryChats = true
+
+	reqPayload, _ := json.Marshal(map[string]any{
+		"model":    "gemini-2.5-flash",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": "Weather in Ankara?"}},
+		"tools": []map[string]any{{
+			"type": "function",
+			"function": map[string]any{
+				"name": "get_weather",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"city": map[string]any{"type": "string"}},
+				},
+			},
+		}},
+	})
+
+	executeStream(rpcExecutorRequest{
+		StreamID:     "stream-malformed-retry",
+		AuthMetadata: authMeta,
+		Model:        "gemini-2.5-flash",
+		Format:       "chat-completions",
+		Stream:       true,
+		Payload:      reqPayload,
+	}, cfg)
+
+	if calls != 2 {
+		t.Fatalf("expected exactly 2 upstream calls (1 initial + 1 retry), got %d", calls)
+	}
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	sawToolFinish := false
+	var toolCalls []any
+	for _, ev := range events {
+		chunk, ok := parseStreamChunkJSON(t, ev.payload)
+		if !ok {
+			continue
+		}
+		choice := chunk["choices"].([]any)[0].(map[string]any)
+		if fr, _ := choice["finish_reason"].(string); fr == "tool_calls" {
+			sawToolFinish = true
+		}
+		delta := choice["delta"].(map[string]any)
+		if tcs, ok := delta["tool_calls"].([]any); ok {
+			toolCalls = append(toolCalls, tcs...)
+		}
+	}
+	if !sawToolFinish || len(toolCalls) != 1 {
+		t.Fatalf("expected finish_reason=tool_calls with 1 tool call, got sawToolFinish=%v toolCalls=%+v", sawToolFinish, toolCalls)
+	}
+}

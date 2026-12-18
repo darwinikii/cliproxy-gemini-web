@@ -1321,3 +1321,80 @@ func TestStripPromptTagHallucinations(t *testing.T) {
 		})
 	}
 }
+
+func TestDiagnoseToolCallFailure(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"send_message","parameters":{"type":"object","properties":{"Recipient":{"type":"string"},"count":{"type":"integer"}}}}}`),
+	}
+	openFC := "<function_calls>"
+	closeFC := "</" + "function_calls>"
+	closeInv := "</" + "invoke>"
+	closeParm := "</" + "parameter>"
+
+	tests := []struct {
+		name        string
+		text        string
+		wantContain string
+	}{
+		{
+			name:        "plain_text_no_failure",
+			text:        "Hello, no tools needed.",
+			wantContain: "",
+		},
+		{
+			name:        "unclosed_function_calls",
+			text:        openFC + `<invoke name="send_message"><parameter name="Recipient">abc` + closeParm + closeInv,
+			wantContain: "Unclosed <function_calls>",
+		},
+		{
+			name:        "unclosed_invoke",
+			text:        openFC + `<invoke name="send_message"><parameter name="Recipient">abc` + closeParm + closeFC,
+			wantContain: "Unclosed <invoke",
+		},
+		{
+			name:        "unclosed_parameter",
+			text:        openFC + `<invoke name="send_message"><parameter name="Recipient">abc` + closeInv + closeFC,
+			wantContain: "Unclosed <parameter",
+		},
+		{
+			name:        "unknown_tool_name",
+			text:        openFC + `<invoke name="unknown_tool">` + closeInv + closeFC,
+			wantContain: `Unknown tool "unknown_tool"`,
+		},
+		{
+			name:        "malformed_parameter_tag",
+			text:        openFC + `<invoke name="send_message"><Recipient>abc</Recipient>` + closeInv + closeFC,
+			wantContain: "Malformed parameter tag",
+		},
+		{
+			name:        "duplicate_parameter",
+			text:        openFC + `<invoke name="send_message"><parameter name="Recipient">a` + closeParm + `<parameter name="Recipient">b` + closeParm + closeInv + closeFC,
+			wantContain: `Duplicate parameter "Recipient"`,
+		},
+		{
+			name:        "unknown_parameter",
+			text:        openFC + `<invoke name="send_message"><parameter name="bogus">a` + closeParm + closeInv + closeFC,
+			wantContain: `Unknown parameter "bogus"`,
+		},
+		{
+			name:        "invalid_non_string_type",
+			text:        openFC + `<invoke name="send_message"><parameter name="count">not-a-number` + closeParm + closeInv + closeFC,
+			wantContain: `Invalid JSON value for non-string parameter "count"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := diagnoseToolCallFailure(tt.text, tools)
+			if tt.wantContain == "" {
+				if got != "" {
+					t.Errorf("diagnoseToolCallFailure() = %q, want empty", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tt.wantContain) {
+				t.Errorf("diagnoseToolCallFailure() = %q, want substring %q", got, tt.wantContain)
+			}
+		})
+	}
+}

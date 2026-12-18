@@ -831,3 +831,159 @@ func TestAnonymousClientInitDynamicDiscovery(t *testing.T) {
 		t.Fatalf("ListModels() = %+v, want [gemini-auto]", models)
 	}
 }
+
+func TestFetchUsageInfoAndSaveLiveSessionNoDeadlock(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := defaultConfig()
+	cfg.CookieCacheDir = tmpDir
+	cfg.Cookies = "__Secure-1PSID=deadlock-psid; __Secure-1PSIDTS=deadlock-ts"
+
+	client, err := NewClient(cfg, false)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	defer client.Close()
+
+	client.mu.Lock()
+	client.cookieHeader = cfg.Cookies
+	client.at = "at-val"
+	client.buildLabel = "bl-val"
+	client.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				client.mu.Lock()
+				client.at = "at-val"
+				client.mu.Unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				client.saveLiveSession()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			client.mu.Lock()
+			client.lastUsageInfo = &GeminiUsageInfo{}
+			client.lastUsageAt = time.Now()
+			client.mu.Unlock()
+			for i := 0; i < 20; i++ {
+				_, _ = client.FetchUsageInfo(ctx)
+			}
+		}()
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock detected in FetchUsageInfo/saveLiveSession under concurrent c.mu.Lock()")
+	}
+
+	pushed, ok := client.loadPushedSession()
+	if !ok {
+		t.Fatal("expected saveLiveSession to persist session file")
+	}
+	var session map[string]string
+	if err := json.Unmarshal([]byte(pushed), &session); err != nil {
+		t.Fatalf("unmarshal session: %v", err)
+	}
+	if session["__Secure-1PSIDTS"] != "deadlock-ts" {
+		t.Errorf("persisted __Secure-1PSIDTS = %q, want %q", session["__Secure-1PSIDTS"], "deadlock-ts")
+	}
+}
+
+func TestNewClientParsesCookiesAndMergeEmptyProtection(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Cookies = "OSID=osid-val; __Secure-1PSID=psid-from-header; __Secure-1PSIDTS=ts-from-header"
+	client, err := NewClient(cfg, false)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	defer client.Close()
+
+	ck := client.GetCookies()
+	if ck.Secure1PSID != "psid-from-header" {
+		t.Errorf("Secure1PSID = %q, want %q", ck.Secure1PSID, "psid-from-header")
+	}
+	if ck.Secure1PSIDTS != "ts-from-header" {
+		t.Errorf("Secure1PSIDTS = %q, want %q", ck.Secure1PSIDTS, "ts-from-header")
+	}
+
+	merged := mergeCookieHeaders(
+		"__Secure-1PSID=valid-psid; __Secure-1PSIDTS=valid-ts; OSID=valid-osid",
+		"__Secure-1PSID=; __Secure-1PSIDTS=",
+	)
+	if got := cookieHeaderValue(merged, "__Secure-1PSID"); got != "valid-psid" {
+		t.Errorf("merged __Secure-1PSID = %q, want %q", got, "valid-psid")
+	}
+	if got := cookieHeaderValue(merged, "__Secure-1PSIDTS"); got != "valid-ts" {
+		t.Errorf("merged __Secure-1PSIDTS = %q, want %q", got, "valid-ts")
+	}
+}
+
+func TestUpdateCookiesJarRollbackAndApplySetCookiesDeletion(t *testing.T) {
+	// 1. applySetCookies deletion on MaxAge < 0 or empty Value
+	header := "__Secure-1PSID=keep; __Secure-1PSIDTS=old-ts; NID=remove-me; SID=remove-empty"
+	updated, changed := applySetCookies(header, []*http.Cookie{
+		{Name: "NID", Value: "anything", MaxAge: -1},
+		{Name: "SID", Value: ""},
+		{Name: "MISSING", Value: "", MaxAge: -1},
+	})
+	if !changed {
+		t.Fatal("expected applySetCookies to report changed=true")
+	}
+	if cookieHeaderValue(updated, "NID") != "" {
+		t.Errorf("expected NID to be deleted, got header %q", updated)
+	}
+	if cookieHeaderValue(updated, "SID") != "" {
+		t.Errorf("expected SID to be deleted, got header %q", updated)
+	}
+	if cookieHeaderValue(updated, "__Secure-1PSID") != "keep" {
+		t.Errorf("expected __Secure-1PSID to remain, got header %q", updated)
+	}
+
+	// 2. UpdateCookies jar rollback removes cookies added by failed attempt
+	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("Sign in"))
+	}))
+	defer failServer.Close()
+
+	cfg := defaultConfig()
+	cfg.Cookies = "__Secure-1PSID=old-psid; OSID=old-osid"
+	client, err := NewClient(cfg, false)
+	if err != nil {
+		t.Fatalf("NewClient error: %v", err)
+	}
+	defer client.Close()
+	client.baseInitURL = failServer.URL + "/app"
+	client.mu.Lock()
+	client.cookieHeader = cfg.Cookies
+	client.mu.Unlock()
+	client.syncJarFromHeader(cfg.Cookies)
+
+	if err := client.UpdateCookies(context.Background(), "__Secure-1PSID=new-psid; OSID=new-osid; EXTRA_BAD=should-not-persist"); err == nil {
+		t.Fatal("expected UpdateCookies to fail against unauthorized server")
+	}
+
+	googleURL, _ := url.Parse("https://google.com/")
+	for _, ck := range client.httpClient.Jar.Cookies(googleURL) {
+		if ck.Name == "EXTRA_BAD" {
+			t.Errorf("expected failed UpdateCookies rollback to remove EXTRA_BAD from jar")
+		}
+		if ck.Name == "__Secure-1PSID" && ck.Value != "old-psid" {
+			t.Errorf("jar __Secure-1PSID = %q, want %q", ck.Value, "old-psid")
+		}
+	}
+}

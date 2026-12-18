@@ -448,6 +448,13 @@ func handleStatus(req managementRequest) managementResponse {
 }
 
 func anonymousModelIDs() []string {
+	for _, client := range getAllClients() {
+		if client != nil && client.anonymous {
+			if ids := clientModelIDs(client); len(ids) > 0 {
+				return ids
+			}
+		}
+	}
 	ids := make([]string, len(advertisedAnonymousModels))
 	copy(ids, advertisedAnonymousModels)
 	return ids
@@ -979,7 +986,7 @@ func handleRefreshAccount(req managementRequest) managementResponse {
 		return jsonManagementResponse(http.StatusBadGateway, map[string]string{"error": "failed to create client: " + err.Error()})
 	}
 
-	rotateErr := client.RotateCookies()
+	rotateErr := client.RotateCookiesSafe()
 	ctx := context.Background()
 	if err := client.Init(ctx); err != nil {
 		client.mu.Lock()
@@ -990,6 +997,9 @@ func handleRefreshAccount(req managementRequest) managementResponse {
 
 	if updated := client.GetCookies(); updated != nil && updated.Secure1PSIDTS != "" {
 		meta["secure_1psidts"] = updated.Secure1PSIDTS
+	}
+	if liveCookies := strings.TrimSpace(client.CookieHeader()); liveCookies != "" {
+		meta["cookies"] = liveCookies
 	}
 	meta["updated_at"] = now
 	if encoded, errMarshal := json.MarshalIndent(meta, "", "  "); errMarshal == nil {

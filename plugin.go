@@ -301,29 +301,38 @@ func handleModelRoute(req modelRouteRequest) modelRouteResponse {
 	baseClean, _, _ := parseModelAndThinkingSuffix(clean)
 
 	known := false
-	if _, ok := anonymousModels[baseClean]; ok {
-		known = true
-	} else if _, ok := anonymousModelAliases[baseClean]; ok {
-		known = true
-	} else {
-		for _, client := range getAllClients() {
-			for _, m := range client.ListModels() {
-				if strings.EqualFold(m.ID, baseClean) || strings.EqualFold(m.ModelID, baseClean) {
+	hasAnonClient := false
+	for _, client := range getAllClients() {
+		if client.anonymous {
+			hasAnonClient = true
+		}
+		for _, m := range client.ListModels() {
+			if strings.EqualFold(m.ID, baseClean) || strings.EqualFold(m.ModelID, baseClean) {
+				known = true
+				break
+			}
+			for _, alias := range m.Aliases {
+				if strings.EqualFold(alias, baseClean) {
 					known = true
-					break
-				}
-				for _, alias := range m.Aliases {
-					if strings.EqualFold(alias, baseClean) {
-						known = true
-						break
-					}
-				}
-				if known {
 					break
 				}
 			}
 			if known {
 				break
+			}
+		}
+		if known {
+			break
+		}
+	}
+	if !known {
+		if _, ok := anonymousModels[baseClean]; ok && baseClean != "gemini-flash-lite" {
+			known = true
+		} else if currentConfig().AllowAnonymous || hasAnonClient {
+			if _, ok := anonymousModels[baseClean]; ok {
+				known = true
+			} else if _, ok := anonymousModelAliases[baseClean]; ok {
+				known = true
 			}
 		}
 	}
@@ -828,8 +837,10 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	var isEmptyRetry bool
 	client, clientKey, metadata, matchedIdx, _, isEmptyRetry = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
 
-	// Only initialize if not anonymous and not already healthy
-	if !client.anonymous && !client.IsHealthy() {
+	// Initialize anonymous clients lazily once for dynamic discovery; initialize authenticated clients if unhealthy
+	if client.anonymous {
+		client.ensureAnonymousInit(ctx)
+	} else if !client.IsHealthy() {
 		ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := client.Init(ctxInit); err != nil {
@@ -896,26 +907,55 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	var thinkMode int
 
 	if client.anonymous {
-		resolvedModel, modeID, thinkMode, extra, err = resolveAnonymousModel(cfgModel, cfg.DefaultModel)
-		if err != nil {
-			return executorResponse{}, err
+		discovered := client.ListModels()
+		if len(discovered) > 0 {
+			if resolved, dynErr := resolveGeminiModel(cfgModel, discovered); dynErr == nil {
+				model = resolved
+				_, suffixThink, hasSuffix := parseModelAndThinkingSuffix(cfgModel)
+				if hasSuffix {
+					thinkingLevel = suffixThink
+				} else {
+					thinkingLevel = thinkingLevelFromEffort(chatReq.ReasoningEffort)
+				}
+				if thinkingLevel == 0 {
+					thinkingLevel = thinkingLevelFromEffort(cfg.ReasoningEffort)
+				}
+				if thinkingLevel == 0 {
+					thinkingLevel = 4
+				}
+				temporary = cfg.TemporaryChats || !cfg.SaveHistory
+			}
 		}
-		model = geminiModel{
-			ModelInfo: ModelInfo{
-				ID:                         resolvedModel,
-				Object:                     "model",
-				OwnedBy:                    "google",
-				DisplayName:                resolvedModel,
-				Name:                       resolvedModel,
-				Description:                resolvedModel,
-				SupportedGenerationMethods: []string{"chat-completions"},
-				UserDefined:                false,
-			},
-			ModelID:     resolvedModel,
-			ModelNumber: modeID,
+		if model.ID == "" {
+			resolvedModel, modeID, thinkMode, extra, err = resolveAnonymousModel(cfgModel, cfg.DefaultModel)
+			if err != nil {
+				return executorResponse{}, err
+			}
+			model = geminiModel{
+				ModelInfo: ModelInfo{
+					ID:                         resolvedModel,
+					Object:                     "model",
+					OwnedBy:                    "google",
+					DisplayName:                resolvedModel,
+					Name:                       resolvedModel,
+					Description:                resolvedModel,
+					SupportedGenerationMethods: []string{"chat-completions"},
+					UserDefined:                false,
+				},
+				ModelID:     resolvedModel,
+				ModelNumber: modeID,
+			}
+			_, _, hasSuffix := parseModelAndThinkingSuffix(cfgModel)
+			thinkingLevel = thinkMode
+			if !hasSuffix {
+				if effortThink := thinkingLevelFromEffort(chatReq.ReasoningEffort); effortThink > 0 {
+					thinkingLevel = effortThink
+				} else if cfgThink := thinkingLevelFromEffort(cfg.ReasoningEffort); cfgThink > 0 {
+					thinkingLevel = cfgThink
+				}
+			}
+			temporary = cfg.TemporaryChats || !cfg.SaveHistory
 		}
-		thinkingLevel = thinkMode
-		temporary = cfg.TemporaryChats || !cfg.SaveHistory
 	} else {
 		resolvedModel, err := resolveGeminiModel(cfgModel, client.ListModels())
 		if err != nil {
@@ -978,11 +1018,10 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 			isAuth, isRateLimit, isTransient := classifyBardError(bardErr)
 			if isAuth && !refreshedSessionOnce && !client.anonymous {
 				refreshedSessionOnce = true
-				if err := client.refreshSessionToken(ctx); err == nil {
-					// Re-init client after session refresh
-					ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
-					_ = client.Init(ctxInit)
-					cancel()
+				ctxRefresh, cancel := context.WithTimeout(ctx, 30*time.Second)
+				refreshErr := client.RefreshSession(ctxRefresh)
+				cancel()
+				if refreshErr == nil {
 					continue // retry once with refreshed session
 				}
 			}
@@ -1037,7 +1076,44 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	var toolCalls []openAIToolCall
 	tcMode, _ := parseToolChoice(chatReq.ToolChoice)
 	if len(chatReq.Tools) > 0 && tcMode != "none" {
-		toolCalls, finalText, _ = parseToolCallsWithSchema(finalText, chatReq.Tools)
+		rawText := finalText
+		toolCalls, finalText, _ = parseToolCallsWithSchema(rawText, chatReq.Tools)
+		if len(toolCalls) == 0 {
+			if failureReason := diagnoseToolCallFailure(rawText, chatReq.Tools); failureReason != "" {
+				retryPrompt := buildToolCallRetryPrompt(failureReason, chatReq.Tools)
+				var retryMetadata []interface{}
+				retryInput := retryPrompt
+				if !cfg.TemporaryChats && finalCid != "" {
+					retryMetadata = []interface{}{finalCid, finalRid, finalRcid}
+				} else {
+					retryInput = prompt + rawText + "\n<|im_end|>\n<|im_start|>user\n" + retryPrompt + "\n<|im_end|>\n<|im_start|>assistant\n"
+				}
+				retryText, retryReasoning, _, retryUsage, retryCid, retryRid, retryRcid, retryActualModel, retryErr := executeGeminiNonStream(ctx, client, retryInput, model, thinkingLevel, retryMetadata, nil, temporary, extra)
+				if retryErr == nil {
+					if retryCid != "" {
+						finalCid, finalRid, finalRcid = retryCid, retryRid, retryRcid
+					}
+					if retryActualModel != "" {
+						actualModel = retryActualModel
+					}
+					if retryUsage != nil {
+						finalUsage = retryUsage
+					}
+					if retryCalls, retryCleaned, ok := parseToolCallsWithSchema(retryText, chatReq.Tools); ok && len(retryCalls) > 0 {
+						toolCalls = retryCalls
+						finalText = retryCleaned
+						if strings.TrimSpace(retryReasoning) != "" {
+							finalReasoning = retryReasoning
+						}
+					} else if strings.TrimSpace(retryCleaned) != "" && diagnoseToolCallFailure(retryText, chatReq.Tools) == "" {
+						finalText = retryCleaned
+						if strings.TrimSpace(retryReasoning) != "" {
+							finalReasoning = retryReasoning
+						}
+					}
+				}
+			}
+		}
 	}
 	finalText = stripPromptTagHallucinations(finalText)
 	if len(toolCalls) == 0 {
@@ -1163,7 +1239,9 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	var isEmptyRetry bool
 	client, clientKey, metadata, matchedIdx, _, isEmptyRetry = resolveSessionAffinity(cfg, &chatReq, client, clientKey, sessionModelKey)
 
-	if !client.anonymous && !client.IsHealthy() {
+	if client.anonymous {
+		client.ensureAnonymousInit(ctx)
+	} else if !client.IsHealthy() {
 		ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := client.Init(ctxInit); err != nil {
@@ -1270,36 +1348,65 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	var thinkMode int
 
 	if client.anonymous {
-		resolvedModel, modeID, thinkMode, extra, err = resolveAnonymousModel(cfgModel, cfg.DefaultModel)
-		if err != nil {
-			closeReq := streamCloseRequest{
-				StreamID: streamID,
-				Error:    err.Error(),
-				ErrorDetail: &envelopeError{
-					Code:       errorCodeModelNotFound,
-					Message:    err.Error(),
-					HTTPStatus: http.StatusNotFound,
-				},
+		discovered := client.ListModels()
+		if len(discovered) > 0 {
+			if resolved, dynErr := resolveGeminiModel(cfgModel, discovered); dynErr == nil {
+				model = resolved
+				_, suffixThink, hasSuffix := parseModelAndThinkingSuffix(cfgModel)
+				if hasSuffix {
+					thinkingLevel = suffixThink
+				} else {
+					thinkingLevel = thinkingLevelFromEffort(chatReq.ReasoningEffort)
+				}
+				if thinkingLevel == 0 {
+					thinkingLevel = thinkingLevelFromEffort(cfg.ReasoningEffort)
+				}
+				if thinkingLevel == 0 {
+					thinkingLevel = 4
+				}
+				temporary = cfg.TemporaryChats || !cfg.SaveHistory
 			}
-			_, _ = callHost(methodHostStreamClose, closeReq)
-			return
 		}
-		model = geminiModel{
-			ModelInfo: ModelInfo{
-				ID:                         resolvedModel,
-				Object:                     "model",
-				OwnedBy:                    "google",
-				DisplayName:                resolvedModel,
-				Name:                       resolvedModel,
-				Description:                resolvedModel,
-				SupportedGenerationMethods: []string{"chat-completions"},
-				UserDefined:                false,
-			},
-			ModelID:     resolvedModel,
-			ModelNumber: modeID,
+		if model.ID == "" {
+			resolvedModel, modeID, thinkMode, extra, err = resolveAnonymousModel(cfgModel, cfg.DefaultModel)
+			if err != nil {
+				closeReq := streamCloseRequest{
+					StreamID: streamID,
+					Error:    err.Error(),
+					ErrorDetail: &envelopeError{
+						Code:       errorCodeModelNotFound,
+						Message:    err.Error(),
+						HTTPStatus: http.StatusNotFound,
+					},
+				}
+				_, _ = callHost(methodHostStreamClose, closeReq)
+				return
+			}
+			model = geminiModel{
+				ModelInfo: ModelInfo{
+					ID:                         resolvedModel,
+					Object:                     "model",
+					OwnedBy:                    "google",
+					DisplayName:                resolvedModel,
+					Name:                       resolvedModel,
+					Description:                resolvedModel,
+					SupportedGenerationMethods: []string{"chat-completions"},
+					UserDefined:                false,
+				},
+				ModelID:     resolvedModel,
+				ModelNumber: modeID,
+			}
+			_, _, hasSuffix := parseModelAndThinkingSuffix(cfgModel)
+			thinkingLevel = thinkMode
+			if !hasSuffix {
+				if effortThink := thinkingLevelFromEffort(chatReq.ReasoningEffort); effortThink > 0 {
+					thinkingLevel = effortThink
+				} else if cfgThink := thinkingLevelFromEffort(cfg.ReasoningEffort); cfgThink > 0 {
+					thinkingLevel = cfgThink
+				}
+			}
+			temporary = cfg.TemporaryChats || !cfg.SaveHistory
 		}
-		thinkingLevel = thinkMode
-		temporary = cfg.TemporaryChats || !cfg.SaveHistory
 	} else {
 		resolvedModel, err := resolveGeminiModel(cfgModel, client.ListModels())
 		if err != nil {
@@ -1687,11 +1794,10 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 			isAuth, isRateLimit, isTransient := classifyBardError(bardErr)
 			if isAuth && !refreshedSessionOnce && !client.anonymous && !everEmittedDelta {
 				refreshedSessionOnce = true
-				if err := client.refreshSessionToken(ctx); err == nil {
-					// Re-init client after session refresh
-					ctxInit, cancel := context.WithTimeout(ctx, 30*time.Second)
-					_ = client.Init(ctxInit)
-					cancel()
+				ctxRefresh, cancel := context.WithTimeout(ctx, 30*time.Second)
+				refreshErr := client.RefreshSession(ctxRefresh)
+				cancel()
+				if refreshErr == nil {
 					continue // retry once with refreshed session
 				}
 			}
@@ -1775,9 +1881,8 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 		break
 	}
 
-	stopKeepalive()
-
 	if lastErr != nil {
+		stopKeepalive()
 		pe := classifyExecutionError(lastErr)
 		closeReq := streamCloseRequest{
 			StreamID:    streamID,
@@ -1799,6 +1904,57 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	if hasTools && tcMode != "none" {
 		var cleanedContent string
 		toolCalls, cleanedContent, _ = parseToolCallsWithSchema(bufferedText, chatReq.Tools)
+		if len(toolCalls) == 0 {
+			if failureReason := diagnoseToolCallFailure(bufferedText, chatReq.Tools); failureReason != "" {
+				retryPrompt := buildToolCallRetryPrompt(failureReason, chatReq.Tools)
+				var retryMetadata []interface{}
+				retryInput := retryPrompt
+				if !cfg.TemporaryChats && finalCid != "" {
+					retryMetadata = []interface{}{finalCid, finalRid, finalRcid}
+				} else {
+					retryInput = prompt + bufferedText + "\n<|im_end|>\n<|im_start|>user\n" + retryPrompt + "\n<|im_end|>\n<|im_start|>assistant\n"
+				}
+				var retryContentBuf strings.Builder
+				var retryReasoningBuf strings.Builder
+				retryText, retryReasoning, _, retryUsage, retryCid, retryRid, retryRcid, retryActualModel, retryErr := executeGeminiStream(ctx, client, retryInput, model, thinkingLevel, retryMetadata, nil, temporary, extra, func(contentDelta, reasoningDelta string) {
+					retryContentBuf.WriteString(contentDelta)
+					retryReasoningBuf.WriteString(reasoningDelta)
+				})
+				if retryErr == nil {
+					retryRaw := retryText
+					if strings.TrimSpace(retryRaw) == "" {
+						retryRaw = retryContentBuf.String()
+					}
+					if strings.TrimSpace(retryReasoning) == "" {
+						retryReasoning = retryReasoningBuf.String()
+					}
+					if retryCid != "" {
+						finalCid, finalRid, finalRcid = retryCid, retryRid, retryRcid
+					}
+					if retryActualModel != "" {
+						actualModel = retryActualModel
+					}
+					if retryUsage != nil {
+						finalUsage = retryUsage
+					}
+					if retryCalls, retryCleaned, ok := parseToolCallsWithSchema(retryRaw, chatReq.Tools); ok && len(retryCalls) > 0 {
+						toolCalls = retryCalls
+						if emittedContent.Len() == 0 {
+							cleanedContent = retryCleaned
+						}
+						if !streamedReasoning && strings.TrimSpace(retryReasoning) != "" {
+							streamReasoning = retryReasoning
+						}
+					} else if emittedContent.Len() == 0 && strings.TrimSpace(retryCleaned) != "" && diagnoseToolCallFailure(retryRaw, chatReq.Tools) == "" {
+						cleanedContent = retryCleaned
+						pendingContent = ""
+						if !streamedReasoning && strings.TrimSpace(retryReasoning) != "" {
+							streamReasoning = retryReasoning
+						}
+					}
+				}
+			}
+		}
 		if len(toolCalls) > 0 {
 			finalAssistantContent = cleanedContent
 		} else {
@@ -1807,6 +1963,7 @@ func executeStream(req rpcExecutorRequest, cfg pluginConfig) {
 	} else {
 		finalAssistantContent = applyStopSequences(stripPromptTagHallucinations(finalAssistantContent), chatReq.Stop)
 	}
+	stopKeepalive()
 	finalAssistantContent = stripPromptTagHallucinations(finalAssistantContent)
 
 	finalReasoning := streamReasoning

@@ -548,6 +548,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 func writeToolInstructionWithChoice(b *strings.Builder, tools []json.RawMessage, tcMode, tcForced string) {
 	b.WriteString("[Client Tools Protocol]\n")
 	b.WriteString("The client host provides and executes the tools listed below whenever you emit a <function_calls> block. You do not execute commands or access local resources yourself; the client runs each tool call on your behalf and returns the output in the next message. Client-side tools have NO per-turn or per-session call limit. NEVER claim external command or terminal tools are disabled by the system.\n")
+	b.WriteString("ONLY call tools explicitly declared in the list below; NEVER invent or guess unlisted tool names.\n")
 	b.WriteString("Available client tool definitions:\n")
 	for _, tool := range tools {
 		b.WriteString(compactJSON(string(tool)))
@@ -1715,6 +1716,158 @@ func stripPromptTagHallucinations(text string) string {
 	}
 	text = promptTagReplacer.Replace(text)
 	return strings.TrimSpace(text)
+}
+
+func diagnoseToolCallFailure(text string, tools []json.RawMessage) string {
+	hasFC := strings.Contains(text, "<function_calls")
+	hasInvoke := strings.Contains(text, "<invoke")
+	if !hasFC && !hasInvoke {
+		return ""
+	}
+
+	const (
+		openFC    = "<function_calls>"
+		closeFC   = "</" + "function_calls>"
+		closeInv  = "</" + "invoke>"
+		closeParm = "</" + "parameter>"
+	)
+	if !strings.Contains(text, openFC) {
+		if hasFC {
+			return "Malformed <function_calls> opening tag; use exact " + openFC + "..." + closeFC + "."
+		}
+		return "Found <invoke> outside " + openFC + "..." + closeFC + " wrapper."
+	}
+
+	exactTools, lowerTools := parseDeclaredToolSchemas(tools)
+	hasDeclaredTools := len(exactTools) > 0
+	allowedNames := strings.Join(toolNamesFromSpecs(tools), ", ")
+
+	pos := 0
+	for {
+		relStart := strings.Index(text[pos:], openFC)
+		if relStart < 0 {
+			break
+		}
+		fcStart := pos + relStart
+		fcBodyStart := fcStart + len(openFC)
+		relEnd := strings.Index(text[fcBodyStart:], closeFC)
+		if relEnd < 0 {
+			return "Unclosed <function_calls> block (missing " + closeFC + ")."
+		}
+		fcBodyEnd := fcBodyStart + relEnd
+		fcEnd := fcBodyEnd + len(closeFC)
+		fcBody := text[fcBodyStart:fcBodyEnd]
+
+		p := skipXMLWhitespace(fcBody, 0)
+		blockInvokes := 0
+		for p < len(fcBody) {
+			invName, invBodyStart, ok := parseXMLOpenTagNameAttr(fcBody, p, "invoke")
+			if !ok {
+				return "Malformed <invoke> tag; use exact <invoke name=\"tool_name\">..." + closeInv + "."
+			}
+			relInvClose := strings.Index(fcBody[invBodyStart:], closeInv)
+			if relInvClose < 0 {
+				return fmt.Sprintf("Unclosed <invoke name=%q> tag (missing %s).", invName, closeInv)
+			}
+			invBody := fcBody[invBodyStart : invBodyStart+relInvClose]
+			p = skipXMLWhitespace(fcBody, invBodyStart+relInvClose+len(closeInv))
+
+			var toolSchema declaredToolSchema
+			hasMatchedTool := false
+			if hasDeclaredTools {
+				if matched, ok := exactTools[invName]; ok {
+					toolSchema = matched
+					invName = matched.exactName
+					hasMatchedTool = true
+				} else if matched, ok := lowerTools[strings.ToLower(invName)]; ok {
+					toolSchema = matched
+					invName = matched.exactName
+					hasMatchedTool = true
+				} else {
+					if allowedNames != "" {
+						return fmt.Sprintf("Unknown tool %q; allowed tools: %s.", invName, allowedNames)
+					}
+					return fmt.Sprintf("Unknown tool %q.", invName)
+				}
+			}
+
+			seenParams := make(map[string]bool)
+			q := skipXMLWhitespace(invBody, 0)
+			for q < len(invBody) {
+				paramName, paramBodyStart, ok := parseXMLOpenTagNameAttr(invBody, q, "parameter")
+				if !ok {
+					snippet := invBody[q:]
+					if gt := strings.IndexByte(snippet, '>'); gt >= 0 && gt < 40 {
+						snippet = snippet[:gt+1]
+					} else if len(snippet) > 32 {
+						snippet = snippet[:32]
+					}
+					return fmt.Sprintf("Malformed parameter tag %q inside tool %q; use exact <parameter name=\"...\">...%s.", strings.TrimSpace(snippet), invName, closeParm)
+				}
+				relParamClose := strings.Index(invBody[paramBodyStart:], closeParm)
+				if relParamClose < 0 {
+					return fmt.Sprintf("Unclosed <parameter name=%q> tag inside tool %q (missing %s).", paramName, invName, closeParm)
+				}
+				rawVal := stripAtMostOneEdgeNewline(invBody[paramBodyStart : paramBodyStart+relParamClose])
+				q = skipXMLWhitespace(invBody, paramBodyStart+relParamClose+len(closeParm))
+
+				if seenParams[paramName] {
+					return fmt.Sprintf("Duplicate parameter %q in tool %q.", paramName, invName)
+				}
+				seenParams[paramName] = true
+
+				if hasMatchedTool && len(toolSchema.properties) > 0 && !toolSchema.additionalProperties {
+					if _, declared := toolSchema.properties[paramName]; !declared {
+						return fmt.Sprintf("Unknown parameter %q for tool %q.", paramName, invName)
+					}
+				}
+
+				propSchema, hasProp := toolSchema.properties[paramName]
+				if hasProp && propSchema.hasKnownType && !propSchema.allowsString {
+					trimmed := strings.TrimSpace(rawVal)
+					if trimmed == "" || !json.Valid([]byte(trimmed)) {
+						return fmt.Sprintf("Invalid JSON value for non-string parameter %q in tool %q.", paramName, invName)
+					}
+					switch trimmed[0] {
+					case '{':
+						if !propSchema.allowsObject {
+							return fmt.Sprintf("Invalid object value for parameter %q in tool %q.", paramName, invName)
+						}
+					case '[':
+						if !propSchema.allowsArray {
+							return fmt.Sprintf("Invalid array value for parameter %q in tool %q.", paramName, invName)
+						}
+					case '"':
+						return fmt.Sprintf("Invalid string value for non-string parameter %q in tool %q.", paramName, invName)
+					default:
+						if !propSchema.allowsScalar {
+							return fmt.Sprintf("Invalid scalar value for parameter %q in tool %q.", paramName, invName)
+						}
+					}
+				}
+			}
+			blockInvokes++
+		}
+		if blockInvokes == 0 {
+			return "Empty <function_calls> block with no <invoke> elements."
+		}
+		pos = fcEnd
+	}
+	return ""
+}
+
+func buildToolCallRetryPrompt(failureReason string, tools []json.RawMessage) string {
+	var b strings.Builder
+	b.WriteString("Your previous tool call was malformed and could not be parsed: ")
+	b.WriteString(strings.TrimSpace(failureReason))
+	b.WriteString("\n")
+	if names := toolNamesFromSpecs(tools); len(names) > 0 {
+		b.WriteString("Declared tools (exact case-sensitive names): ")
+		b.WriteString(strings.Join(names, ", "))
+		b.WriteString(".\n")
+	}
+	b.WriteString("Re-emit ONLY the corrected <function_calls> block using exact <invoke name=\"tool_name\"><parameter name=\"param_name\">value" + "</" + "parameter>" + "</" + "invoke> syntax and ONLY declared tools. If no tool call is needed, reply with plain text and no <function_calls> block.")
+	return b.String()
 }
 
 func parseToolCallsWithSchema(text string, tools []json.RawMessage) ([]openAIToolCall, string, bool) {

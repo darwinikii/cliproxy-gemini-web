@@ -126,6 +126,7 @@ type Client struct {
 	sessionValidator      func(ctx context.Context, cookieHeader string) error
 	sessionMu             sync.Mutex
 	refreshOnce           sync.Once
+	anonInitOnce          sync.Once
 	envCookieHash         string
 	cookieCacheDir        string
 	lastSavedSession      string
@@ -141,9 +142,19 @@ type Client struct {
 
 func NewClient(cfg pluginConfig, anonymous bool) (*Client, error) {
 	jar, _ := cookiejar.New(nil)
+	psid := cfg.Secure1PSID
+	psidts := cfg.Secure1PSIDTS
+	if cfg.Cookies != "" {
+		if psid == "" {
+			psid = cookieHeaderValue(cfg.Cookies, "__Secure-1PSID")
+		}
+		if psidts == "" {
+			psidts = cookieHeaderValue(cfg.Cookies, "__Secure-1PSIDTS")
+		}
+	}
 	cookies := &CookieStore{
-		Secure1PSID:   cfg.Secure1PSID,
-		Secure1PSIDTS: cfg.Secure1PSIDTS,
+		Secure1PSID:   psid,
+		Secure1PSIDTS: psidts,
 		UpdatedAt:     time.Now(),
 		Source:        cookieSourceEnv,
 	}
@@ -234,9 +245,10 @@ func (c *Client) Init(ctx context.Context) error {
 	c.cookies.Secure1PSID = cleanCookie(c.cookies.Secure1PSID)
 	configPSIDTS := cleanCookie(c.cookies.Secure1PSIDTS)
 	c.cookies.Secure1PSIDTS = configPSIDTS
+	psid := c.cookies.Secure1PSID
 	c.cookies.mu.Unlock()
 
-	if c.cookies.Secure1PSID != "" && c.cookies.Secure1PSIDTS == "" {
+	if psid != "" && configPSIDTS == "" {
 		if cachedTS, err := c.LoadCachedCookies(); err == nil && cachedTS != "" {
 			c.cookies.mu.Lock()
 			c.cookies.Secure1PSIDTS = cachedTS
@@ -245,7 +257,7 @@ func (c *Client) Init(ctx context.Context) error {
 		}
 	}
 
-	if c.cookies.Secure1PSID != "" && c.cookies.Secure1PSIDTS == "" {
+	if psid != "" && configPSIDTS == "" {
 		if err := c.RotateCookies(); err != nil {
 			// Log but continue
 		}
@@ -253,7 +265,9 @@ func (c *Client) Init(ctx context.Context) error {
 
 	// Initialize jar with all cookies from configured cookie header (if any)
 	// This ensures all cookies (SAPISID, APISID, NID, __Secure-3PSID, OSID, __Secure-OSID, etc.) are in the jar
+	c.mu.RLock()
 	configuredCookieHeader := c.configuredCookieHeader
+	c.mu.RUnlock()
 	if configuredCookieHeader != "" {
 		c.syncJarFromHeader(configuredCookieHeader)
 	} else {
@@ -352,6 +366,51 @@ func (c *Client) syncJarFromHeader(header string) {
 	}
 }
 
+func (c *Client) ensureAnonymousInit(ctx context.Context) {
+	if !c.anonymous {
+		return
+	}
+	c.mu.RLock()
+	initialized := c.healthy && c.buildLabel != "" && len(c.cachedModels) > 0
+	c.mu.RUnlock()
+	if initialized {
+		return
+	}
+	c.anonInitOnce.Do(func() {
+		initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_ = c.Init(initCtx)
+	})
+}
+
+// RefreshSession refreshes the Gemini session token under sessionMu protection.
+func (c *Client) RefreshSession(ctx context.Context) error {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if err := c.refreshSessionTokenCompat(ctx); err != nil {
+		return err
+	}
+	if !c.anonymous {
+		c.mu.RLock()
+		liveHeader := c.cookieHeader
+		c.mu.RUnlock()
+		if liveHeader != "" {
+			c.syncJarFromHeader(liveHeader)
+		}
+		c.syncCookiePair(liveHeader)
+		_ = c.SaveCachedCookies()
+		c.saveLiveSession()
+	}
+	return nil
+}
+
+// RotateCookiesSafe rotates session cookies under sessionMu protection.
+func (c *Client) RotateCookiesSafe() error {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	return c.RotateCookies()
+}
+
 func (c *Client) ensureAutoRefresh() {
 	if c.autoRefresh {
 		c.refreshOnce.Do(func() { go c.startAutoRefresh() })
@@ -439,7 +498,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 		configuredCookieHeader = c.configuredCookieHeader
 		liveAtStart = c.cookieHeader
 		c.mu.RUnlock()
-		cookieStr = mergeCookieHeaders(extraCookies, configuredCookieHeader, fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
+		cookieStr = mergeCookieHeaders(extraCookies, configuredCookieHeader, formatPSIDCookieHeader(psid, psidts))
 
 		commonHeaders = browserHeaders
 
@@ -476,7 +535,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 			c.mu.RLock()
 			configuredCookieHeader := c.configuredCookieHeader
 			c.mu.RUnlock()
-			cookieStr = mergeCookieHeaders("", configuredCookieHeader, fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
+			cookieStr = mergeCookieHeaders("", configuredCookieHeader, formatPSIDCookieHeader(psid, psidts))
 		}
 
 		browserHeaders := map[string]string{
@@ -621,6 +680,10 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	c.healthy = true
 	c.mu.Unlock()
 
+	if !c.anonymous && len(models) > 0 {
+		invalidateModelsCacheOnly()
+	}
+
 	return nil
 }
 
@@ -632,10 +695,12 @@ func (c *Client) startAutoRefresh() {
 		select {
 		case <-ticker.C:
 			c.sessionMu.Lock()
+			refreshCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			rotateErr, sessionErr, healthy := refreshSessionHealth(
 				c.RotateCookies,
-				func() error { return c.refreshSessionToken(context.Background()) },
+				func() error { return c.refreshSessionToken(refreshCtx) },
 			)
+			cancel()
 			c.mu.Lock()
 			c.healthy = healthy
 			c.mu.Unlock()
@@ -710,6 +775,7 @@ func (c *Client) RotateCookies() error {
 	}
 
 	found := false
+	var rotatedPSID, rotatedPSIDTS string
 	for _, cookie := range resp.Cookies() {
 		if cookie.Name == "__Secure-1PSIDTS" {
 			c.cookies.mu.Lock()
@@ -717,13 +783,17 @@ func (c *Client) RotateCookies() error {
 			c.cookies.UpdatedAt = time.Now()
 			c.cookies.Source = cookieSourceRotation
 			psidts = cookie.Value
+			rotatedPSID = c.cookies.Secure1PSID
+			rotatedPSIDTS = c.cookies.Secure1PSIDTS
 			found = true
-			_ = c.saveCachedCookiesLocked()
 			c.cookies.mu.Unlock()
 		}
 		if c.httpClient != nil && c.httpClient.Jar != nil && resp.Request != nil && resp.Request.URL != nil {
 			c.httpClient.Jar.SetCookies(resp.Request.URL, []*http.Cookie{cookie})
 		}
+	}
+	if found {
+		_ = c.writeCachedCookies(rotatedPSID, rotatedPSIDTS)
 	}
 
 	if !found {
@@ -748,15 +818,12 @@ func (c *Client) RotateCookies() error {
 	return nil
 }
 
-func (c *Client) saveCachedCookiesLocked() error {
-	if c.cookieCacheDir == "" {
+func (c *Client) writeCachedCookies(psid, psidts string) error {
+	if c.cookieCacheDir == "" || psid == "" || psidts == "" {
 		return nil
 	}
-	psid := c.cookies.Secure1PSID
-	psidts := c.cookies.Secure1PSIDTS
-	if psid == "" || psidts == "" {
-		return nil
-	}
+	c.sessionFileMu.Lock()
+	defer c.sessionFileMu.Unlock()
 	if err := os.MkdirAll(c.cookieCacheDir, 0o700); err != nil {
 		return err
 	}
@@ -834,6 +901,9 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) error {
 		c.cookieHeader = prevCookieHeader
 		c.mu.Unlock()
 
+		if freshJar, jerr := cookiejar.New(nil); jerr == nil && c.httpClient != nil {
+			c.httpClient.Jar = freshJar
+		}
 		if prevCookieHeader != "" {
 			c.syncJarFromHeader(prevCookieHeader)
 		} else if prevConfiguredCookieHeader != "" {
@@ -977,7 +1047,7 @@ func (c *Client) FetchUsageInfo(ctx context.Context) (*GeminiUsageInfo, error) {
 		c.mu.RUnlock()
 		return cached, nil
 	}
-	cookieHeader := c.CookieHeader()
+	cookieHeader := c.cookieHeader
 	if cookieHeader == "" {
 		cookieHeader = c.configuredCookieHeader
 	}
@@ -1141,25 +1211,23 @@ func (c *Client) DeleteConversation(ctx context.Context, cid string) error {
 }
 
 func (c *Client) syncCookiePair(cookieHeader string) {
-	if c.cookieCacheDir == "" {
-		return
-	}
 	psid := cookieHeaderValue(cookieHeader, "__Secure-1PSID")
 	psidts := cookieHeaderValue(cookieHeader, "__Secure-1PSIDTS")
-	if psid == "" || psidts == "" {
+	if psid != "" || psidts != "" {
+		c.cookies.mu.Lock()
+		if psid != "" {
+			c.cookies.Secure1PSID = psid
+		}
+		if psidts != "" {
+			c.cookies.Secure1PSIDTS = psidts
+		}
+		c.cookies.UpdatedAt = time.Now()
+		c.cookies.mu.Unlock()
+	}
+	if c.cookieCacheDir == "" || psid == "" || psidts == "" {
 		return
 	}
-	// Ensure cache directory exists
-	_ = os.MkdirAll(c.cookieCacheDir, 0o700)
-	hash := sha256.Sum256([]byte(psid))
-	filename := filepath.Join(c.cookieCacheDir, fmt.Sprintf("psidts_%x.json", hash[:8]))
-	data := map[string]string{
-		"__Secure-1PSID":   psid,
-		"__Secure-1PSIDTS": psidts,
-		"updated_at":       time.Now().UTC().Format(time.RFC3339),
-	}
-	encoded, _ := json.MarshalIndent(data, "", "  ")
-	_ = writeFileAtomic(filename, encoded, 0o600)
+	_ = c.writeCachedCookies(psid, psidts)
 }
 
 func (c *Client) LoadCachedCookies() (string, error) {
@@ -1187,8 +1255,10 @@ func (c *Client) LoadCachedCookies() (string, error) {
 
 func (c *Client) SaveCachedCookies() error {
 	c.cookies.mu.RLock()
-	defer c.cookies.mu.RUnlock()
-	return c.saveCachedCookiesLocked()
+	psid := c.cookies.Secure1PSID
+	psidts := c.cookies.Secure1PSIDTS
+	c.cookies.mu.RUnlock()
+	return c.writeCachedCookies(psid, psidts)
 }
 
 func (c *Client) loadPushedSession() (string, bool) {
@@ -1258,10 +1328,18 @@ func (c *Client) usePushedSession(sessionJSON string) {
 	if v, ok := session["generationID"]; ok {
 		c.generationID = v
 	}
+	var restoredHeader string
 	if v, ok := session["cookieHeader"]; ok {
 		c.cookieHeader = v
+		if v != "" {
+			c.configuredCookieHeader = v
+			restoredHeader = v
+		}
 	}
 	c.mu.Unlock()
+	if restoredHeader != "" {
+		c.syncJarFromHeader(restoredHeader)
+	}
 }
 
 // ============================================================================
@@ -1329,22 +1407,63 @@ func cleanupClientPool(activeKeys map[string]bool, maxSize int) {
 }
 
 func getClientKey(cfg pluginConfig, authMetadata map[string]any) string {
-	if authMetadata == nil {
-		if cfg.AllowAnonymous && cfg.Cookies == "" && cfg.Secure1PSID == "" {
-			return "anonymous"
+	authUser := strings.TrimSpace(cfg.AuthUser)
+	proxy := strings.TrimSpace(cfg.Proxy)
+	cookies := strings.TrimSpace(cfg.Cookies)
+	psid := cleanCookie(cfg.Secure1PSID)
+	home := ""
+
+	if authMetadata != nil {
+		if v, ok := authMetadata["auth_user"].(string); ok && strings.TrimSpace(v) != "" {
+			authUser = strings.TrimSpace(v)
 		}
-		return "home:" + cfg.CookieCacheDir
+		if v, ok := authMetadata["proxy"].(string); ok && strings.TrimSpace(v) != "" {
+			proxy = strings.TrimSpace(v)
+		}
+		if v, ok := authMetadata["cookies"].(string); ok && strings.TrimSpace(v) != "" {
+			cookies = strings.TrimSpace(v)
+		}
+		if v, ok := authMetadata["secure_1psid"].(string); ok && strings.TrimSpace(v) != "" {
+			psid = cleanCookie(v)
+		}
+		if v, ok := authMetadata["home"].(string); ok && strings.TrimSpace(v) != "" {
+			home = strings.TrimSpace(v)
+		}
 	}
-	if cookies, ok := authMetadata["cookies"].(string); ok && cookies != "" {
-		return "cookie:" + cookieHeaderHash(cookies)
+
+	if psid == "" && cookies != "" {
+		psid = cleanCookie(cookieHeaderValue(cookies, "__Secure-1PSID"))
 	}
-	if psid, ok := authMetadata["secure_1psid"].(string); ok && psid != "" {
-		return "psid:" + cookieHeaderHash(psid)
+
+	var base string
+	switch {
+	case psid != "":
+		base = "psid:" + cookieHeaderHash(psid)
+	case cookies != "":
+		base = "cookie:" + cookieHeaderHash(cookies)
+	case home != "":
+		base = "home:" + home
+	case authMetadata == nil:
+		if cfg.AllowAnonymous {
+			base = "anonymous"
+		} else {
+			base = "home:" + cfg.CookieCacheDir
+		}
+	default:
+		if anon, _ := authMetadata["anonymous"].(bool); anon || cfg.AllowAnonymous {
+			base = "anonymous"
+		} else {
+			base = "default"
+		}
 	}
-	if home, ok := authMetadata["home"].(string); ok && home != "" {
-		return "home:" + home
+
+	if authUser != "" {
+		base += "|u=" + authUser
 	}
-	return "default"
+	if proxy != "" {
+		base += "|p=" + cookieHeaderHash(proxy)[:12]
+	}
+	return base
 }
 
 func getOrCreateClient(cfg pluginConfig, authMetadata map[string]any) (*Client, error) {
@@ -1433,6 +1552,17 @@ func cleanCookie(v string) string {
 	return v
 }
 
+func formatPSIDCookieHeader(psid, psidts string) string {
+	var parts []string
+	if psid != "" {
+		parts = append(parts, "__Secure-1PSID="+psid)
+	}
+	if psidts != "" {
+		parts = append(parts, "__Secure-1PSIDTS="+psidts)
+	}
+	return strings.Join(parts, "; ")
+}
+
 func mergeCookieHeaders(headers ...string) string {
 	var parts []string
 	seen := make(map[string]bool)
@@ -1450,6 +1580,10 @@ func mergeCookieHeaders(headers ...string) string {
 			name := part
 			if idx := strings.Index(part, "="); idx >= 0 {
 				name = strings.TrimSpace(part[:idx])
+				val := strings.TrimSpace(part[idx+1:])
+				if name == "" || val == "" {
+					continue
+				}
 			}
 			if !seen[name] {
 				seen[name] = true
@@ -1467,9 +1601,32 @@ func mergeCookieHeaders(headers ...string) string {
 func applySetCookies(header string, cookies []*http.Cookie) (string, bool) {
 	changed := false
 	for _, ck := range cookies {
+		if ck == nil {
+			continue
+		}
 		name := ck.Name
 		value := ck.Value
-		if name == "" || value == "" {
+		if name == "" {
+			continue
+		}
+		if ck.MaxAge < 0 || value == "" {
+			var newParts []string
+			removed := false
+			for _, part := range strings.Split(header, ";") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				if strings.HasPrefix(part, name+"=") {
+					removed = true
+					continue
+				}
+				newParts = append(newParts, part)
+			}
+			if removed {
+				header = strings.Join(newParts, "; ")
+				changed = true
+			}
 			continue
 		}
 		// Check if cookie already exists with same value
@@ -1554,10 +1711,11 @@ func (c *Client) saveLiveSession() {
 	}
 	c.cookies.mu.RLock()
 	psid := c.cookies.Secure1PSID
+	psidts := c.cookies.Secure1PSIDTS
 	c.cookies.mu.RUnlock()
 
 	c.mu.RLock()
-	cookieHeader := c.CookieHeader()
+	cookieHeader := c.cookieHeader
 	at := c.at
 	pushID := c.pushID
 	buildLabel := c.buildLabel
@@ -1569,6 +1727,12 @@ func (c *Client) saveLiveSession() {
 	if psid == "" {
 		return
 	}
+	if psidts == "" && cookieHeader != "" {
+		psidts = cookieHeaderValue(cookieHeader, "__Secure-1PSIDTS")
+	}
+
+	c.sessionFileMu.Lock()
+	defer c.sessionFileMu.Unlock()
 
 	// Ensure cache directory exists
 	_ = os.MkdirAll(c.cookieCacheDir, 0o700)
@@ -1577,15 +1741,16 @@ func (c *Client) saveLiveSession() {
 	filename := filepath.Join(c.cookieCacheDir, fmt.Sprintf("session_%x.json", hash[:8]))
 
 	session := map[string]string{
-		"__Secure-1PSID": psid,
-		"cookieHeader":   cookieHeader,
-		"at":             at,
-		"pushID":         pushID,
-		"buildLabel":     buildLabel,
-		"sessionID":      sessionID,
-		"language":       language,
-		"generationID":   generationID,
-		"updated_at":     time.Now().UTC().Format(time.RFC3339),
+		"__Secure-1PSID":   psid,
+		"__Secure-1PSIDTS": psidts,
+		"cookieHeader":     cookieHeader,
+		"at":               at,
+		"pushID":           pushID,
+		"buildLabel":       buildLabel,
+		"sessionID":        sessionID,
+		"language":         language,
+		"generationID":     generationID,
+		"updated_at":       time.Now().UTC().Format(time.RFC3339),
 	}
 
 	encoded, _ := json.MarshalIndent(session, "", "  ")
